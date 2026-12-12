@@ -11,6 +11,8 @@
 
 #include "pi.h"
 
+#define TB8703N_BOOT_MARKER_BASE	0xbfe80000ULL
+
 /**
  * map_range - Map a contiguous range of physical pages into virtual memory
  *
@@ -100,6 +102,12 @@ asmlinkage u64 __init create_init_idmap(pgd_t *pg_dir, pteval_t clrmask)
 		  text_prot, IDMAP_ROOT_LEVEL, (pte_t *)pg_dir, false, 0);
 	map_range(&ptep, (u64)__initdata_begin, (u64)_end, (u64)__initdata_begin,
 		  data_prot, IDMAP_ROOT_LEVEL, (pte_t *)pg_dir, false, 0);
+
+	/* Keep the lk2nd marker page reachable while the initial idmap is active. */
+	map_range(&ptep, TB8703N_BOOT_MARKER_BASE,
+		  TB8703N_BOOT_MARKER_BASE + PAGE_SIZE,
+		  TB8703N_BOOT_MARKER_BASE, data_prot, IDMAP_ROOT_LEVEL,
+		  (pte_t *)pg_dir, false, 0);
 
 	return ptep;
 }

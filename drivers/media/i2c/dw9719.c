@@ -62,7 +62,10 @@ static int dw9719_detect(struct dw9719_device *dw9719)
 		return ret;
 
 	if (val != DW9719_ID) {
-		dev_err(dw9719->dev, "Failed to detect correct id\n");
+		/* TB8703N-M236: log the actual value for part identification */
+		dev_err(dw9719->dev,
+			"Failed to detect correct id (read 0x%llx, want 0x%x)\n",
+			val, DW9719_ID);
 		return -ENXIO;
 	}
 

@@ -1,0 +1,19 @@
+on early-init
+    write /proc/sys/kernel/sched_boost 1
+    setprop sys.usb.controller 7000000.usb
+    setprop persist.sys.usb.config adb
+    setprop sys.usb.config adb
+
+on fs
+    mkdir /dev/block/bootdevice 0755 root root
+    symlink /dev/block/by-name /dev/block/bootdevice/by-name
+    mount_all /vendor/etc/fstab.qcom
+
+on post-fs-data
+    start gatekeeperd
+
+on property:keystore.module_hash.sent=true
+    setprop sys.usb.controller 7000000.usb
+    setprop persist.sys.usb.config adb
+    setprop sys.usb.config none
+    setprop sys.usb.config adb

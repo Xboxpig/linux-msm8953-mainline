@@ -7,6 +7,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interconnect.h>
+#include <linux/init.h>
 #include <linux/irq.h>
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
@@ -15,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/string.h>
 
 #include "msm_mdss.h"
 #include "msm_kms.h"
@@ -47,6 +49,12 @@ struct msm_mdss {
 	u32 num_mdp_paths;
 	struct icc_path *reg_bus_path;
 };
+
+static bool msm_lk2nd_simplefb_handoff(void)
+{
+	return strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+	       !strstr(saved_command_line, "lk2nd.m102=1");
+}
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
 					    struct msm_mdss *msm_mdss)
@@ -378,6 +386,23 @@ static int msm_mdss_reset(struct device *dev)
 {
 	struct reset_control *reset;
 
+	/*
+	 * TB8703N-M183: this GCC_MDSS_BCR pulse is the root cause of the
+	 * "backlight on, black glass" state under the lk2nd simplefb
+	 * handoff.  The M181/M182 tracers caught it red-handed: mdss_probe
+	 * (on every deferred-probe attempt) asserts the MDSS block reset
+	 * for 20 ms, wiping the live scanout lk2nd left running - INTF1
+	 * timing engine, DSI controller (CTRL 0x1f3 -> 0) and DSI PHY/PLL
+	 * (DEC 0x5e -> POR) - while the panel + backlight stay powered, so
+	 * the glass goes permanently black with no Linux-visible error.
+	 * Skip the reset when preserving the bootloader scanout; real KMS
+	 * takeover boots (lk2nd.m102=1) keep the clean-slate reset.
+	 */
+	if (msm_lk2nd_simplefb_handoff()) {
+		dev_info(dev, "TB8703N-M183: skipping GCC_MDSS_BCR reset to preserve lk2nd scanout\n");
+		return 0;
+	}
+
 	reset = reset_control_get_optional_exclusive(dev, NULL);
 	if (!reset) {
 		/* Optional reset not specified */
@@ -490,6 +515,10 @@ static int __maybe_unused mdss_runtime_suspend(struct device *dev)
 	struct msm_mdss *mdss = dev_get_drvdata(dev);
 
 	DBG("");
+	if (msm_lk2nd_simplefb_handoff()) {
+		dev_info(dev, "TB8703N-M51: preserving lk2nd MDSS scanout\n");
+		return 0;
+	}
 
 	return msm_mdss_disable(mdss);
 }

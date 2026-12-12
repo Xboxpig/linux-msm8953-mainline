@@ -33,6 +33,17 @@ static int qcom_reset_set_assert(struct reset_controller_dev *rcdev,
 	map = &rst->reset_map[id];
 	mask = map->bitmask ? map->bitmask : BIT(map->bit);
 
+	/* TB8703N-M182: catch any Linux-side BCR pulse (MDSS kill hunt) */
+	{
+		static atomic_t m182_rst_prints = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&m182_rst_prints) <= 20) {
+			pr_info("TB8703N-M182: qcom reset id=%lu reg=0x%x %s\n",
+				id, map->reg, assert ? "assert" : "deassert");
+			dump_stack();
+		}
+	}
+
 	regmap_update_bits(rst->regmap, map->reg, mask, assert ? mask : 0);
 
 	/* Read back the register to ensure write completion, ignore the value */

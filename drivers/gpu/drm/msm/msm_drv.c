@@ -77,7 +77,7 @@ static int msm_drm_uninit(struct device *dev)
 	 */
 	if (ddev->registered) {
 		drm_dev_unregister(ddev);
-		if (priv->kms)
+		if (priv->kms_initialized)
 			drm_atomic_helper_shutdown(ddev);
 	}
 
@@ -93,7 +93,7 @@ static int msm_drm_uninit(struct device *dev)
 	msm_perf_debugfs_cleanup(priv);
 	msm_rd_debugfs_cleanup(priv);
 
-	if (priv->kms)
+	if (priv->kms_initialized)
 		msm_drm_kms_uninit(dev);
 
 	msm_deinit_vram(ddev);
@@ -115,11 +115,13 @@ bool msm_use_mmu(struct drm_device *dev)
 	/*
 	 * a2xx comes with its own MMU
 	 * On other platforms IOMMU can be declared specified either for the
-	 * MDP/DPU device or for its parent, MDSS device.
+	 * MDP/DPU device, its parent MDSS device, or the GPU itself when a
+	 * render-only master is used.
 	 */
 	return priv->is_a2xx ||
 		device_iommu_mapped(dev->dev) ||
-		device_iommu_mapped(dev->dev->parent);
+		device_iommu_mapped(dev->dev->parent) ||
+		(priv->gpu_pdev && device_iommu_mapped(&priv->gpu_pdev->dev));
 }
 
 static int msm_init_vram(struct drm_device *dev)
@@ -255,16 +257,21 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv)
 			goto err_destroy_wq;
 	}
 
-	ret = msm_init_vram(ddev);
-	if (ret)
-		goto err_destroy_wq;
-
 	dma_set_max_seg_size(dev, UINT_MAX);
 
 	/* Bind all our sub-components: */
 	ret = component_bind_all(dev, ddev);
 	if (ret)
-		goto err_deinit_vram;
+		goto err_destroy_wq;
+
+	/*
+	 * GPU components publish gpu_pdev while binding.  Do this afterwards so
+	 * a render-only master can discover the GPU's IOMMU rather than trying
+	 * to allocate the legacy no-IOMMU VRAM carveout.
+	 */
+	ret = msm_init_vram(ddev);
+	if (ret)
+		goto err_msm_uninit;
 
 	ret = msm_gem_shrinker_init(ddev);
 	if (ret)
@@ -274,6 +281,11 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv)
 		ret = msm_drm_kms_init(dev, drv);
 		if (ret)
 			goto err_msm_uninit;
+		if (!priv->kms_initialized) {
+			/* Keep the render node, but advertise no unusable KMS interface. */
+			ddev->driver_features &= ~DRIVER_MODESET;
+			ddev->driver_features &= ~DRIVER_ATOMIC;
+		}
 	} else {
 		/* valid only for the dummy headless case, where of_node=NULL */
 		WARN_ON(dev->of_node);
@@ -289,7 +301,7 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv)
 	if (ret)
 		goto err_msm_uninit;
 
-	if (priv->kms_init) {
+	if (priv->kms_initialized) {
 		drm_kms_helper_poll_init(ddev);
 		msm_fbdev_setup(ddev);
 	}
@@ -301,8 +313,6 @@ err_msm_uninit:
 
 	return ret;
 
-err_deinit_vram:
-	msm_deinit_vram(ddev);
 err_destroy_wq:
 	destroy_workqueue(priv->wq);
 err_put_dev:
@@ -906,6 +916,7 @@ static const struct drm_driver msm_driver = {
 	.ioctls             = msm_ioctls,
 	.num_ioctls         = ARRAY_SIZE(msm_ioctls),
 	.fops               = &fops,
+	/* Keep the upstream driver name so Mesa selects the msm/Freedreno target. */
 	.name               = "msm",
 	.desc               = "MSM Snapdragon DRM",
 	.date               = "20130625",

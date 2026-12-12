@@ -343,7 +343,14 @@ void msm_debugfs_init(struct drm_minor *minor)
 	if (priv->gpu_pdev)
 		msm_debugfs_gpu_init(minor);
 
-	if (priv->kms) {
+	/*
+	 * TB8703N-M170: with the lk2nd simplefb deferral (TB8703N-M49),
+	 * priv->kms is allocated at probe time but priv->kms->funcs stays
+	 * NULL because kms_init never ran. Registering KMS debugfs (or
+	 * dereferencing funcs) here would oops and kill the deferred-probe
+	 * kworker, blocking all later driver probes (dwc3 USB, panel, ...).
+	 */
+	if (priv->kms && priv->kms->funcs) {
 		drm_debugfs_create_files(msm_kms_debugfs_list,
 					 ARRAY_SIZE(msm_kms_debugfs_list),
 					 minor->debugfs_root, minor);
@@ -354,7 +361,7 @@ void msm_debugfs_init(struct drm_minor *minor)
 	debugfs_create_file("shrink", S_IRWXU, minor->debugfs_root,
 		dev, &shrink_fops);
 
-	if (priv->kms && priv->kms->funcs->debugfs_init)
+	if (priv->kms && priv->kms->funcs && priv->kms->funcs->debugfs_init)
 		priv->kms->funcs->debugfs_init(priv->kms, minor);
 
 	fault_create_debugfs_attr("fail_gem_alloc", minor->debugfs_root,

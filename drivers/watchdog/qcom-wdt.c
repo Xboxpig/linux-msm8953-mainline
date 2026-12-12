@@ -4,6 +4,8 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/hrtimer.h>
+#include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -49,7 +51,72 @@ struct qcom_wdt {
 	unsigned long		rate;
 	void __iomem		*base;
 	const u32		*layout;
+	struct hrtimer		tb8703n_cutoff_timer;
+	ktime_t			tb8703n_feed_deadline;
+	bool			tb8703n_keepalive_forever;
+	bool			tb8703n_managed;
+	bool			tb8703n_cutoff_fired;
+	int			tb8703n_bark_irq;
+	u32			tb8703n_feed_count;
 };
+
+static void __iomem *wdt_addr(struct qcom_wdt *wdt, enum wdt_reg reg);
+
+static unsigned int tb8703n_wdt_cutoff_seconds(void)
+{
+	static const char key[] = "lk2nd.wdt_seconds=";
+	const char *arg = strstr(saved_command_line, key);
+	unsigned int seconds = CONFIG_WATCHDOG_OPEN_TIMEOUT;
+
+	if (arg && (sscanf(arg + strlen(key), "%u", &seconds) != 1 ||
+		    seconds < 30 || seconds > 1800))
+		seconds = CONFIG_WATCHDOG_OPEN_TIMEOUT;
+
+	return seconds;
+}
+
+static enum hrtimer_restart tb8703n_wdt_cutoff_tick(struct hrtimer *timer)
+{
+	struct qcom_wdt *wdt = container_of(timer, struct qcom_wdt,
+					  tb8703n_cutoff_timer);
+	u32 timeout;
+
+	if (wdt->tb8703n_keepalive_forever ||
+	    ktime_before(ktime_get(), wdt->tb8703n_feed_deadline)) {
+		writel(1, wdt_addr(wdt, WDT_RST));
+		wdt->tb8703n_feed_count++;
+		if (wdt->tb8703n_feed_count <= 2)
+			pr_info("TB8703N finite WDT feed %u\n",
+				wdt->tb8703n_feed_count);
+		hrtimer_forward_now(timer, ktime_set(10, 0));
+		return HRTIMER_RESTART;
+	}
+
+	if (!wdt->tb8703n_cutoff_fired) {
+		wdt->tb8703n_cutoff_fired = true;
+		if (wdt->tb8703n_bark_irq > 0)
+			disable_irq_nosync(wdt->tb8703n_bark_irq);
+		timeout = 128 * wdt->rate / 1000;
+		writel(0, wdt_addr(wdt, WDT_EN));
+		writel(1, wdt_addr(wdt, WDT_RST));
+		writel(timeout, wdt_addr(wdt, WDT_BARK_TIME));
+		writel(timeout, wdt_addr(wdt, WDT_BITE_TIME));
+		writel(QCOM_WDT_ENABLE, wdt_addr(wdt, WDT_EN));
+		wmb();
+		pr_emerg("TB8703N finite WDT deadline reached; forcing hardware bite\n");
+	}
+
+	/* Keep the APSS counter clocked until the forced bite resets the SoC. */
+	hrtimer_forward_now(timer, ms_to_ktime(10));
+	return HRTIMER_RESTART;
+}
+
+static void tb8703n_wdt_cutoff_cancel(void *data)
+{
+	struct qcom_wdt *wdt = data;
+
+	hrtimer_cancel(&wdt->tb8703n_cutoff_timer);
+}
 
 static void __iomem *wdt_addr(struct qcom_wdt *wdt, enum wdt_reg reg)
 {
@@ -65,6 +132,21 @@ struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 static irqreturn_t qcom_wdt_isr(int irq, void *arg)
 {
 	struct watchdog_device *wdd = arg;
+	struct qcom_wdt *wdt = to_qcom_wdt(wdd);
+
+	/*
+	 * The KPSS bark line remains asserted until the hardware bite.  During
+	 * temporary TB8703N boots, repeatedly servicing it floods ramoops and
+	 * destroys the early boot record that explains why the feeder stopped.
+	 * Keep the watchdog running so the existing bite recovery still happens.
+	 */
+	if (wdt->tb8703n_bark_irq == irq && wdt->tb8703n_managed) {
+		disable_irq_nosync(irq);
+		pr_emerg("TB8703N WDT bark (%s): feeds=%u status=0x%08x; awaiting bite\n",
+			 wdt->tb8703n_keepalive_forever ? "continuous" : "finite",
+			 wdt->tb8703n_feed_count,
+			 readl(wdt_addr(wdt, WDT_STS)));
+	}
 
 	watchdog_notify_pretimeout(wdd);
 
@@ -194,6 +276,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct device_node *np = dev->of_node;
 	const struct qcom_wdt_match_data *data;
+	unsigned int cutoff_seconds;
 	u32 percpu_offset;
 	int irq, ret;
 	struct clk *clk;
@@ -251,6 +334,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 				       "wdt_bark", &wdt->wdd);
 		if (ret)
 			return ret;
+		wdt->tb8703n_bark_irq = irq;
 
 		wdt->wdd.info = &qcom_wdt_pt_info;
 		wdt->wdd.pretimeout = 1;
@@ -292,6 +376,34 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	ret = devm_watchdog_register_device(dev, &wdt->wdd);
 	if (ret)
 		return ret;
+
+	if (of_machine_is_compatible("lenovo,tb8703n") &&
+	    (strstr(saved_command_line, "lk2nd.m28=finite-wdt-shell") ||
+	     strstr(saved_command_line, "lk2nd.m28=continuous-wdt-shell"))) {
+		wdt->tb8703n_managed = true;
+		wdt->tb8703n_keepalive_forever =
+			strstr(saved_command_line,
+			       "lk2nd.m28=continuous-wdt-shell") != NULL;
+		cutoff_seconds = tb8703n_wdt_cutoff_seconds();
+		hrtimer_init(&wdt->tb8703n_cutoff_timer, CLOCK_MONOTONIC,
+			     HRTIMER_MODE_REL_PINNED_HARD);
+		wdt->tb8703n_cutoff_timer.function = tb8703n_wdt_cutoff_tick;
+		if (!wdt->tb8703n_keepalive_forever)
+			wdt->tb8703n_feed_deadline =
+				ktime_add(ktime_get(),
+					  ktime_set(cutoff_seconds, 0));
+		ret = devm_add_action_or_reset(dev, tb8703n_wdt_cutoff_cancel, wdt);
+		if (ret)
+			return ret;
+		hrtimer_start(&wdt->tb8703n_cutoff_timer,
+			      ktime_set(10, 0),
+			      HRTIMER_MODE_REL_PINNED_HARD);
+		if (wdt->tb8703n_keepalive_forever)
+			dev_warn(dev, "TB8703N continuous WDT keepalive armed\n");
+		else
+			dev_warn(dev, "TB8703N finite WDT feed armed for %d seconds\n",
+				 cutoff_seconds);
+	}
 
 	platform_set_drvdata(pdev, wdt);
 	return 0;

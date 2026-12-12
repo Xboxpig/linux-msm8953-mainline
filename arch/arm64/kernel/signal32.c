@@ -11,6 +11,7 @@
 #include <linux/signal.h>
 #include <linux/syscalls.h>
 #include <linux/ratelimit.h>
+#include <linux/atomic.h>
 
 #include <asm/esr.h>
 #include <asm/fpsimd.h>
@@ -38,6 +39,14 @@ struct compat_vfp_sigframe {
 #define VFP_STORAGE_SIZE	sizeof(struct compat_vfp_sigframe)
 
 #define FSR_WRITE_SHIFT		(11)
+
+/* Bounded diagnostics for the AArch32 signal-frame stack transition. */
+static atomic_t tb8703n_compat_signal_trace = ATOMIC_INIT(0);
+
+static bool tb8703n_compat_signal_trace_allowed(void)
+{
+	return atomic_inc_return(&tb8703n_compat_signal_trace) <= 128;
+}
 
 struct compat_aux_sigframe {
 	struct compat_vfp_sigframe	vfp;
@@ -183,6 +192,7 @@ static int compat_restore_sigframe(struct pt_regs *regs,
 				   struct compat_sigframe __user *sf)
 {
 	int err;
+	unsigned long old_sp = regs->compat_sp;
 	sigset_t set;
 	struct compat_aux_sigframe __user *aux;
 	unsigned long psr;
@@ -221,6 +231,11 @@ static int compat_restore_sigframe(struct pt_regs *regs,
 	aux = (struct compat_aux_sigframe __user *) sf->uc.uc_regspace;
 	if (err == 0 && system_supports_fpsimd())
 		err |= compat_restore_vfp_context(&aux->vfp);
+
+	if (!err && tb8703n_compat_signal_trace_allowed())
+		pr_info("TB8703N-COMPAT-SIGNAL: phase=restore pid=%d sigframe=%p old_sp=%08lx new_sp=%08lx pc=%08lx\n",
+			current->pid, sf, old_sp, (unsigned long)regs->compat_sp,
+			(unsigned long)regs->pc);
 
 	return err;
 }
@@ -315,6 +330,7 @@ static void compat_setup_return(struct pt_regs *regs, struct k_sigaction *ka,
 				compat_ulong_t __user *rc, void __user *frame,
 				int usig)
 {
+	unsigned long old_sp = regs->compat_sp;
 	compat_ulong_t handler = ptr_to_compat(ka->sa.sa_handler);
 	compat_ulong_t retcode;
 	compat_ulong_t spsr = regs->pstate & ~(PSR_f | PSR_AA32_E_BIT);
@@ -352,6 +368,11 @@ static void compat_setup_return(struct pt_regs *regs, struct k_sigaction *ka,
 	regs->compat_lr	= retcode;
 	regs->pc	= handler;
 	regs->pstate	= spsr;
+
+	if (tb8703n_compat_signal_trace_allowed())
+		pr_info("TB8703N-COMPAT-SIGNAL: phase=setup pid=%d sig=%d old_sp=%08lx frame=%p new_sp=%08lx handler=%08lx lr=%08lx\n",
+			current->pid, usig, old_sp, frame, (unsigned long)regs->compat_sp,
+			(unsigned long)handler, (unsigned long)retcode);
 }
 
 static int compat_setup_sigframe(struct compat_sigframe __user *sf,

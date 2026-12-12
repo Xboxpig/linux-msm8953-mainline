@@ -591,6 +591,29 @@ static int qcom_iommu_of_xlate(struct device *dev,
 	return iommu_fwspec_add_ids(dev, &asid, 1);
 }
 
+/*
+ * TB8703N-M185: under the lk2nd simplefb handoff the MDP is actively
+ * scanning out the bootloader framebuffer (physical addresses, SMMU
+ * context in reset/bypass).  The default DMA domain attach at device-add
+ * time would init the context (restore_sec_cfg + SCTLR.M=1 over an empty
+ * pagetable) and every in-flight MDP fetch would fault/terminate - the
+ * m183a/m184a boots hard-rebooted right at that point.  Give the display
+ * controller an IDENTITY default domain instead so the context is left
+ * exactly as the bootloader handed it over.  Real KMS takeover boots
+ * (lk2nd.m102=1) keep the translating DMA domain.
+ */
+static int qcom_iommu_def_domain_type(struct device *dev)
+{
+	if (strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+	    !strstr(saved_command_line, "lk2nd.m102=1") &&
+	    strstr(dev_name(dev), "display-controller")) {
+		dev_info(dev, "TB8703N-M185: IDENTITY iommu domain for lk2nd scanout\n");
+		return IOMMU_DOMAIN_IDENTITY;
+	}
+
+	return 0;
+}
+
 static const struct iommu_ops qcom_iommu_ops = {
 	.identity_domain = &qcom_iommu_identity_domain,
 	.capable	= qcom_iommu_capable,
@@ -598,6 +621,7 @@ static const struct iommu_ops qcom_iommu_ops = {
 	.probe_device	= qcom_iommu_probe_device,
 	.device_group	= generic_device_group,
 	.of_xlate	= qcom_iommu_of_xlate,
+	.def_domain_type = qcom_iommu_def_domain_type,
 	.pgsize_bitmap	= SZ_4K | SZ_64K | SZ_1M | SZ_16M,
 	.default_domain_ops = &(const struct iommu_domain_ops) {
 		.attach_dev	= qcom_iommu_attach_dev,
@@ -685,6 +709,9 @@ static int qcom_iommu_ctx_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct qcom_iommu_dev *qcom_iommu = dev_get_drvdata(dev->parent);
 	int ret, irq;
+
+	/* TB8703N-M182: timestamp ctx probes (MDSS kill hunt) */
+	pr_info("TB8703N-M182: iommu ctx probe %s\n", dev_name(dev));
 
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)

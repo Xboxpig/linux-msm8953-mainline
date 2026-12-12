@@ -69,6 +69,16 @@ static int rpm_reg_write_active(struct qcom_rpm_reg *vreg)
 	if (!reqlen)
 		return 0;
 
+	/* TB8703N-M181: log every real RPM regulator send (kill-window hunt) */
+	{
+		static atomic_t m181_rpm_prints = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&m181_rpm_prints) <= 80)
+			pr_info("TB8703N-M181: rpm send type=%08x id=%u kvps=%d en=%d uV=%d load=%d\n",
+				vreg->type, vreg->id, reqlen,
+				vreg->is_enabled, vreg->uV, vreg->load);
+	}
+
 	ret = qcom_rpm_smd_write(smd_vreg_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
 				 vreg->type, vreg->id,
 				 req, sizeof(req[0]) * reqlen);

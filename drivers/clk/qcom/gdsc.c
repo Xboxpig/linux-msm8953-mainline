@@ -141,6 +141,16 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 {
 	int ret;
 
+	/* TB8703N-M181: timestamp early-boot gdsc toggles (kill-window hunt) */
+	{
+		static atomic_t m181_gdsc_prints = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&m181_gdsc_prints) <= 50)
+			pr_info("TB8703N-M181: gdsc %s -> %s\n",
+				sc->pd.name ? sc->pd.name : "?",
+				status == GDSC_ON ? "ON" : "OFF");
+	}
+
 	if (status == GDSC_ON && sc->rsupply) {
 		ret = regulator_enable(sc->rsupply);
 		if (ret < 0)

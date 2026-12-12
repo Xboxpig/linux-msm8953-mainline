@@ -6,7 +6,9 @@
  */
 
 #include <linux/kthread.h>
+#include <linux/init.h>
 #include <linux/sched/mm.h>
+#include <linux/string.h>
 #include <uapi/linux/sched/types.h>
 
 #include <drm/drm_aperture.h>
@@ -236,6 +238,21 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	struct drm_crtc *crtc;
 	int ret;
 
+	/*
+	 * Android's temporary simplefb composer writes directly into lk2nd's
+	 * live scanout. DPU KMS initialization resets that scanout before it has
+	 * an atomic client, so do not touch the display pipeline in fallback mode.
+	 * M102 enables fbdev emulation as the first KMS client and explicitly opts
+	 * into an aperture/atomic takeover.
+	 */
+	if (strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+	    !strstr(saved_command_line, "lk2nd.m102=1")) {
+		DRM_DEV_INFO(dev, "TB8703N-M49: deferring DPU KMS for lk2nd simplefb\n");
+		return 0;
+	}
+	if (strstr(saved_command_line, "lk2nd.m102=1"))
+		DRM_DEV_INFO(dev, "TB8703N-M102: fbdev KMS takeover enabled\n");
+
 	/* the fw fb could be anywhere in memory */
 	ret = drm_aperture_remove_framebuffers(drv);
 	if (ret)
@@ -299,6 +316,7 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		DRM_DEV_ERROR(dev, "msm_disp_snapshot_init failed ret = %d\n", ret);
 
 	drm_mode_config_reset(ddev);
+	priv->kms_initialized = true;
 
 	return 0;
 
@@ -306,12 +324,18 @@ err_msm_uninit:
 	return ret;
 }
 
+/*
+ * TB8703N-M170: under the TB8703N-M49 simplefb deferral priv->kms exists
+ * but is only half-initialized (funcs == NULL, kms_initialized == false).
+ * The pm_prepare/pm_complete/shutdown paths below must not touch KMS
+ * state until msm_drm_kms_init() has actually completed.
+ */
 int msm_kms_pm_prepare(struct device *dev)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
-	if (!priv || !priv->kms)
+	if (!priv || !priv->kms || !priv->kms_initialized)
 		return 0;
 
 	return drm_mode_config_helper_suspend(ddev);
@@ -322,7 +346,7 @@ void msm_kms_pm_complete(struct device *dev)
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
-	if (!priv || !priv->kms)
+	if (!priv || !priv->kms || !priv->kms_initialized)
 		return;
 
 	drm_mode_config_helper_resume(ddev);
@@ -340,6 +364,6 @@ void msm_kms_shutdown(struct platform_device *pdev)
 	 * msm_drm_init, drm_dev->registered is used as an indicator that the
 	 * shutdown will be successful.
 	 */
-	if (drm && drm->registered && priv->kms)
+	if (drm && drm->registered && priv->kms && priv->kms_initialized)
 		drm_atomic_helper_shutdown(drm);
 }

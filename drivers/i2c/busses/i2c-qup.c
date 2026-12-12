@@ -902,6 +902,21 @@ static int qup_i2c_wait_for_complete(struct qup_i2c_dev *qup,
 
 	left = wait_for_completion_timeout(&qup->xfer, qup->xfer_timeout);
 	if (!left) {
+		/*
+		 * TB8703N M37: retain the live QUP state before resetting the
+		 * controller so a silent transfer timeout can be attributed to
+		 * the bus, QUP core, or interrupt path.
+		 */
+		if (of_property_read_bool(qup->dev->of_node,
+					  "qcom,tb8703n-i2c-trace"))
+			dev_err(qup->dev,
+				"TB8703N QUP timeout: addr=%#x flags=%#x len=%u state=%#x op=%#x err=%#x i2c=%#x clk=%#x\n",
+				msg->addr, msg->flags, msg->len,
+				readl(qup->base + QUP_STATE),
+				readl(qup->base + QUP_OPERATIONAL),
+				readl(qup->base + QUP_ERROR_FLAGS),
+				readl(qup->base + QUP_I2C_STATUS),
+				readl(qup->base + QUP_I2C_CLK_CTL));
 		writel(1, qup->base + QUP_SW_RESET);
 		ret = -ETIMEDOUT;
 	}

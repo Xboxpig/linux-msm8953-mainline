@@ -1,0 +1,675 @@
+#!/bin/busybox sh
+
+export PATH=/bin:/sbin
+export HOME=/root
+export TERM=linux
+
+/bin/busybox --install -s /bin
+mkdir -p /proc /sys /dev /run /tmp /android
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=0755 tmpfs /dev
+mknod /dev/kmsg c 1 11
+mknod /dev/null c 1 3
+echo 0 > /proc/sys/kernel/printk_ratelimit 2>/dev/null || true
+echo 1000 > /proc/sys/kernel/printk_ratelimit_burst 2>/dev/null || true
+
+echo "M32: preparing protected Android init handoff; printk ratelimit disabled" > /dev/kmsg
+i=0
+while [ ! -e /sys/block/mmcblk0 ] && [ "$i" -lt 30 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+
+if [ ! -e /sys/block/mmcblk0/force_ro ]; then
+	echo "M32-FATAL: mmcblk0 force_ro unavailable" > /dev/kmsg
+	exec /bin/sh
+fi
+# M171: persistence model. Global force_ro=1 blocked every eMMC write and
+# forced tmpfs /data (config lost each boot, OOBE artifacts). Replace with
+# default-deny per-partition BLKROSET: every partition is set read-only
+# except userdata (p49, stock ext4, not FBE), which Android fs_mgr/vold
+# mounts itself per fstab (SPEC-DATA-01 M93 path; wrapper must NOT mount it).
+# persist/modem/dsp/fsg/modemst/config stay RO at the block layer.
+echo 0 > /sys/block/mmcblk0/force_ro
+m171_rw=
+for uevent in /sys/class/block/mmcblk0p*/uevent; do
+	[ -f "$uevent" ] || continue
+	partname=$(sed -n 's/^PARTNAME=//p' "$uevent")
+	devname=$(sed -n 's/^DEVNAME=//p' "$uevent")
+	major=$(sed -n 's/^MAJOR=//p' "$uevent")
+	minor=$(sed -n 's/^MINOR=//p' "$uevent")
+	[ -e "/dev/$devname" ] || mknod "/dev/$devname" b "$major" "$minor"
+	if [ "$partname" = "userdata" ]; then
+		m171_rw="$devname"
+		continue
+	fi
+	blockdev --setro "/dev/$devname" || \
+		echo "M171-WARN: setro failed on $devname ($partname)" > /dev/kmsg
+done
+if [ -n "$m171_rw" ]; then
+	echo "M171: all partitions setro except userdata=$m171_rw" > /dev/kmsg
+else
+	echo "M171-FATAL: userdata partition not found; refusing rw boot" > /dev/kmsg
+	exec /bin/sh
+fi
+
+# M168A: standing ICL-1500 protocol (icl-dvfs closure).  Android sessions on
+# the fused kernel net-discharge at the 500 mA default; raise the smbchg
+# input current limit as early as possible.  Inline (not forked) because the
+# wrapper root and /sys go away at switch_root.  Float voltage stays at the
+# driver default (<=4.35 V hard limit).
+m168a_icl=/sys/class/power_supply/qcom-smbchg-usb/input_current_limit
+i=0
+while [ ! -e "$m168a_icl" ] && [ "$i" -lt 20 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+if [ -e "$m168a_icl" ]; then
+	echo 1500000 > "$m168a_icl" 2>/dev/null
+	echo "M168A: ICL=$(cat "$m168a_icl") after ${i}s wait" > /dev/kmsg
+else
+	echo "M168A-WARN: smbchg ICL node absent after 20s" > /dev/kmsg
+fi
+
+system_dev=
+vendor_dev=
+for uevent in /sys/class/block/mmcblk0p*/uevent; do
+	[ -f "$uevent" ] || continue
+	partname=$(sed -n 's/^PARTNAME=//p' "$uevent")
+	devname=$(sed -n 's/^DEVNAME=//p' "$uevent")
+	major=$(sed -n 's/^MAJOR=//p' "$uevent")
+	minor=$(sed -n 's/^MINOR=//p' "$uevent")
+	[ -e "/dev/$devname" ] || mknod "/dev/$devname" b "$major" "$minor"
+	case "$partname" in
+		system) system_dev="/dev/$devname" ;;
+		vendor) vendor_dev="/dev/$devname" ;;
+	esac
+done
+
+if ! mount -t ext4 -o ro,noload "$system_dev" /android; then
+	echo "M32-FATAL: system ro,noload mount failed" > /dev/kmsg
+	exec /bin/sh
+fi
+if ! mount -t ext4 -o ro,noload "$vendor_dev" /android/vendor; then
+	echo "M32-FATAL: vendor ro,noload mount failed" > /dev/kmsg
+	exec /bin/sh
+fi
+
+# M171: /data is no longer tmpfs — Android mounts real userdata via fstab
+# (mount_all in init.target.rc).  Wrapper must not pre-mount it
+# (G2-PERSIST-DATA).  /cache stays tmpfs; the real cache partition is setro.
+mount -t tmpfs -o mode=0755 tmpfs /android/cache
+# ADB authorization for the first rw boot comes from the pretrusted-host-key
+# libadbd_auth overlay (androidboot.m32bo_host_key=1).  Once Android has
+# mounted /data, the session persists /data/misc/adb/adb_keys for stock auth
+# on later boots.  The tmpfs-era copy is kept only if /android/data happens
+# to be writable (it is not on the ro system mount).
+if mkdir -p /android/data/misc/adb 2>/dev/null; then
+	cp /adb_keys /android/data/misc/adb/adb_keys
+	chown 1000:2000 /android/data/misc/adb /android/data/misc/adb/adb_keys
+	chmod 2750 /android/data/misc/adb
+	chmod 0640 /android/data/misc/adb/adb_keys
+	echo "M81: pretrusted ADB key installed" > /dev/kmsg
+else
+	echo "M171: adb_keys deferred to real /data (host-key overlay active)" > /dev/kmsg
+fi
+
+# M32g through M32l used temporary rc overlays to isolate the second-stage
+# failure.  M32m restores the production rc path while retaining init tracing.
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32m=*) m32_production_rc=1 ;;
+	*) m32_production_rc=0 ;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32q=*) m32_trace_init=0 ;;
+	*) m32_trace_init=1 ;;
+esac
+if [ "$m32_production_rc" = 0 ] && [ -f /m32g-apexd.rc ]; then
+	if mount --bind /m32g-apexd.rc /android/system/etc/init/apexd.rc; then
+		echo "M32G: apexd.rc bind overlay active" > /dev/kmsg
+	else
+		echo "M32G-WARN: apexd.rc bind overlay failed" > /dev/kmsg
+	fi
+fi
+if [ "$m32_production_rc" = 0 ] && [ -f /m32i-init.rc ]; then
+	if mount --bind /m32i-init.rc /android/system/etc/init/hw/init.rc; then
+		echo "M32I: init.rc APEX bootstrap skip overlay active" > /dev/kmsg
+	else
+		echo "M32I-WARN: init.rc bind overlay failed" > /dev/kmsg
+	fi
+fi
+if [ "$m32_trace_init" = 1 ] && [ -f /m32j-init ]; then
+	if mount --bind /m32j-init /android/system/bin/init; then
+		echo "M32J: traced init binary bind overlay active" > /dev/kmsg
+	else
+		echo "M32J-WARN: traced init binary bind overlay failed" > /dev/kmsg
+	fi
+fi
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32x=*)
+		if mount --bind /m32x-init.target.rc /android/vendor/etc/init/hw/init.target.rc &&
+		   mount --bind /m32x-fstab.qcom /android/vendor/etc/fstab.qcom; then
+			echo "M32X: read-only mainline block topology overlays active" > /dev/kmsg
+		else
+			echo "M32X-FATAL: block topology overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32y=*)
+		if mount --bind /m32y-keystore2.rc /android/system/etc/init/keystore2.rc; then
+			echo "M32Y: keystore2 kmsg diagnostic overlay active" > /dev/kmsg
+		else
+			echo "M32Y-FATAL: keystore2 diagnostic overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32aa=*)
+		if mount --bind /m32aa-keystore2 /android/system/bin/keystore2; then
+			echo "M32AA: instrumented keystore2 binary overlay active" > /dev/kmsg
+		else
+			echo "M32AA-FATAL: keystore2 binary overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32ae=*)
+		if mount --bind /m32ae-keymaster.rc /android/vendor/etc/init/android.hardware.keymaster@3.0-service.rc &&
+		   mount --bind /m32ae-keymaster-impl.so /android/vendor/lib64/hw/android.hardware.keymaster@3.0-impl.so; then
+			echo "M32AE: software Keymaster fallback overlays active" > /dev/kmsg
+		else
+			echo "M32AE-FATAL: Keymaster fallback overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32af=*)
+		if mount --bind /m32af-init.rc /android/system/etc/init/hw/init.rc; then
+			echo "M32AF: odsign tmpfs-data bypass overlay active" > /dev/kmsg
+		else
+			echo "M32AF-FATAL: odsign bypass overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32ai=*)
+		if mount --bind /m32ai-usb-configfs.rc /android/vendor/etc/init/hw/init.msm.usb.configfs.rc; then
+			echo "M32AI: mainline USB configfs unbind overlay active" > /dev/kmsg
+		else
+			echo "M32AI-FATAL: USB configfs overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32ap=*)
+		if mount --bind /m32ap-init.usb.configfs.rc /android/system/etc/init/hw/init.usb.configfs.rc; then
+			echo "M32AP: mainline generic USB empty-unbind overlay active" > /dev/kmsg
+		else
+			echo "M32AP-FATAL: generic USB configfs overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32bo=host-key*)
+		if mount --bind /m32bo-libadbd_auth.so /android/system/lib64/libadbd_auth.so; then
+			echo "M32BO: diagnostic host-key libadbd_auth overlay active" > /dev/kmsg
+		else
+			echo "M32BO-FATAL: libadbd_auth overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*androidboot.m32bo_host_key=1*)
+		if mount --bind /m32bq-adb_root /android/system/system_ext/bin/adb_root; then
+			echo "M32BQ: diagnostic adb_root service overlay active" > /dev/kmsg
+		else
+			echo "M32BQ-FATAL: adb_root service overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.pass-simplefb*)
+		if mount --bind /m32bv-hwc-mask /android/vendor/lib64/hw/hwcomposer.msm8953.so &&
+		   mount --bind /m32bv-gralloc-default.so /android/vendor/lib64/hw/gralloc.msm8953.so; then
+			echo "M32BV: framebuffer composer fallback overlays active" > /dev/kmsg
+		else
+			echo "M32BV-FATAL: framebuffer composer fallback overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32by=swiftshader*)
+		if mount --bind /m32by-vendor-build.prop /android/vendor/build.prop &&
+		   mount --bind /m32by-vulkan.pastel.so /android/vendor/lib64/hw/vulkan.adreno.so; then
+			echo "M32BY: ANGLE plus SwiftShader Vulkan overlays active" > /dev/kmsg
+		else
+			echo "M32BY-FATAL: software EGL/Vulkan overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32ca=angle-only*)
+		if mount --bind /m32by-vendor-build.prop /android/vendor/build.prop; then
+			echo "M32CA: ANGLE vendor property overlay active" > /dev/kmsg
+		else
+			echo "M32CA-FATAL: ANGLE vendor property overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32cb=swiftshader-only*)
+		if mount --bind /m32by-vulkan.pastel.so /android/vendor/lib64/hw/vulkan.adreno.so; then
+			echo "M32CB: SwiftShader Vulkan overlay active" > /dev/kmsg
+		else
+			echo "M32CB-FATAL: SwiftShader Vulkan overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32cg=memfd*)
+		if mount --bind /m32cg-init.rc /android/system/etc/init/hw/init.rc; then
+			echo "M32CG: memfd and tmpfs-data init overlay active" > /dev/kmsg
+		else
+			echo "M32CG-FATAL: memfd init overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32ch=bpf-memfd*)
+		if mount --bind /m32ch-init.rc /android/system/etc/init/hw/init.rc; then
+			echo "M32CH: standard BPF, memfd and tmpfs-data init overlay active" > /dev/kmsg
+		else
+			echo "M32CH-FATAL: combined init overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32co=old-bind*)
+		if mount --bind /m32ch-init.rc /android/system/etc/init/hw/init.rc &&
+		   mount --bind /m32ct-vendor-build.prop /android/vendor/build.prop &&
+		   mount --bind /m32bv-gralloc-default.so /android/vendor/lib64/hw/gralloc.msm8953.so &&
+		   mount --bind /m32bv-gralloc-default.so /android/vendor/lib64/hw/gralloc.default.so &&
+		   mount --bind /m32cr-gatekeeper-service /android/vendor/bin/hw/android.hardware.gatekeeper@1.0-service &&
+		   mount --bind /m32cr-libgatekeeper.so /android/vendor/lib64/hw/android.hardware.gatekeeper@1.0-impl.so &&
+		   mount --bind /m32cs-libandroid_servers.so /android/system/lib64/libandroid_servers.so &&
+		   mount --bind /m32cw-services.jar /android/system/framework/services.jar; then
+			echo "M32CZ: bounded audio client waits and staged Connectivity JAR active" > /dev/kmsg
+		else
+			echo "M32CZ-FATAL: framework/vendor/JAR staging failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+
+# M96: native Mesa Freedreno EGL/GLES overlay; no ANGLE or KGSL Vulkan.
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m96=native-mesa*)
+		if mount --bind /m96-vendor-build.prop /android/vendor/build.prop &&
+		   mount --bind /m96-libhardware64.so /android/system/lib64/libhardware.so &&
+		   mount --bind /m96-libhardware64.so /android/vendor/lib64/libhardware.so &&
+		   mount --bind /m96-gralloc64.so /android/vendor/lib64/hw/gralloc.msm8953.so &&
+		   mount --bind /m96-gralloc64.so /android/vendor/lib64/hw/gralloc.default.so &&
+		   mkdir -p /m96-lib64 /m96-vintf &&
+		   cp -a /android/vendor/lib64/. /m96-lib64/ &&
+		   cp -a /android/vendor/etc/vintf/manifest/. /m96-vintf/ &&
+		   cp /m96-mapper4.so /m96-lib64/hw/android.hardware.graphics.mapper@4.0-impl.so &&
+		   cp /m96-libdmabufheap.so /m96-lib64/libdmabufheap.so &&
+		   cp /m96-libminigbm_gralloc_msm.so /m96-lib64/libminigbm_gralloc_msm.so &&
+		   cp /m96-libminigbm_gralloc4_utils.so /m96-lib64/libminigbm_gralloc4_utils.so &&
+		   cp /m200-libhwc2onfbadapter.so /m96-lib64/libhwc2onfbadapter.so &&
+		   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/lib64 &&
+		   cp -a /m96-lib64/. /android/vendor/lib64/ &&
+		   mount --bind /m96-allocator4 /android/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service &&
+		   cp /m96-allocator4.xml /m96-vintf/android.hardware.graphics.allocator@4.0.xml &&
+		   cp /m96-mapper4.xml /m96-vintf/android.hardware.graphics.mapper@4.0.xml &&
+		   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/etc/vintf/manifest &&
+		   cp -a /m96-vintf/. /android/vendor/etc/vintf/manifest/ &&
+		   mount --bind /m96-allocator4.rc /android/vendor/etc/init/android.hardware.graphics.allocator@2.0-service.rc &&
+		   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/lib64/egl &&
+		   cp /m96-libEGL_mesa.so /android/vendor/lib64/egl/libEGL_mesa.so &&
+		   cp /m96-libGLESv1_CM_mesa.so /android/vendor/lib64/egl/libGLESv1_CM_mesa.so &&
+		   cp /m96-libGLESv2_mesa.so /android/vendor/lib64/egl/libGLESv2_mesa.so &&
+		   cp /m96-tb8703n_mesa_glapi.so /android/vendor/lib64/egl/tb8703n_mesa_glapi.so &&
+		   cp -a /m98-audio-lib64/. /android/vendor/lib64/ &&
+		   mount --bind /m98-audio-service /android/vendor/bin/hw/android.hardware.audio.service &&
+		   cp /m96-tb8703n_mesa_gallium_dri.so /android/vendor/lib64/egl/tb8703n_mesa_gallium_dri.so; then
+			echo "M96: native Mesa EGL/GLES plus minigbm allocator overlay active" > /dev/kmsg
+			echo "M98: GPU devfreq kernel and 64-bit audio overlay active" > /dev/kmsg
+		else
+			echo "M96-FATAL: native Mesa overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+
+# M171: the Connectivity JAR used to be staged on tmpfs /data, which is now
+# real userdata owned by Android (wrapper must not touch it).  The m96 block
+# above replaced /android/vendor/lib64 with a tmpfs that survives
+# switch_root; stage the JAR there for the init.rc post-fs-data bind.
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32co=old-bind*)
+		if cp /m32cy-service-connectivity.jar /android/vendor/lib64/m32cy-service-connectivity.jar &&
+		   chmod 0644 /android/vendor/lib64/m32cy-service-connectivity.jar &&
+		   cp /adb_keys /android/vendor/lib64/m171-adbkey.pub &&
+		   chmod 0644 /android/vendor/lib64/m171-adbkey.pub; then
+			echo "M171: Connectivity JAR + adb pubkey staged on vendor/lib64 tmpfs" > /dev/kmsg
+		else
+			echo "M171-FATAL: vendor/lib64 tmpfs staging failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32dq=no-media32*)
+		if mount --bind /m32dq-drmserver.rc /android/system/etc/init/drmserver.rc &&
+		   mount --bind /m32dq-mediaserver.rc /android/system/etc/init/mediaserver.rc; then
+			echo "M32DQ: 32-bit drmserver and mediaserver suppressed" > /dev/kmsg
+		else
+			echo "M32DQ-FATAL: media service rc overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32ea=no-sensors-widevine*)
+		for m32ea_rc in \
+			/android/vendor/etc/init/android.hardware.sensors@1.0-service.rc \
+			/android/vendor/etc/init/android.hardware.drm@1.4-service.widevine.rc; do
+			if ! mount --bind /m32ea-empty.rc "$m32ea_rc"; then
+				echo "M32EA-FATAL: failed to suppress $m32ea_rc" > /dev/kmsg
+				exec /bin/sh
+			fi
+		done
+		echo "M32EA: suppressed sensors and widevine HAL rc files" > /dev/kmsg
+		;;
+esac
+
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32dt=no-rescue*)
+		/android/system/bin/setprop persist.sys.disable_rescue 1
+		echo "M32DT: RescueParty disabled for diagnostic boot" > /dev/kmsg
+		;;
+esac
+
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32dw=no-32hal*)
+		for m32dw_rc in \
+			/android/vendor/etc/init/android.hardware.cas@1.2-service.rc \
+			/android/vendor/etc/init/android.hardware.camera.provider@2.4-service.rc \
+			/android/vendor/etc/init/android.hardware.media.omx@1.0-service.rc; do
+			if ! mount --bind /m32dw-empty-hal.rc "$m32dw_rc"; then
+				echo "M32DW-FATAL: failed to suppress $m32dw_rc" > /dev/kmsg
+				exec /bin/sh
+			fi
+		done
+		echo "M32DW: suppressed known 32-bit HAL rc files" > /dev/kmsg
+		;;
+esac
+
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m32eg=*)
+		if mount --bind /m32eg-init.qcom.rc /android/vendor/etc/init/hw/init.qcom.rc; then
+			echo "M32EG: duplicate vendor.audio-hal override suppressed" > /dev/kmsg
+		else
+			echo "M32EG-FATAL: init.qcom.rc overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m68=ril*)
+		if ! mount --bind /m68-init.class_main.sh /android/vendor/bin/init.class_main.sh; then
+			echo "M68-FATAL: no-RIL class-main overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		for m68_rc in \
+			/android/vendor/etc/init/qcrild.rc \
+			/android/vendor/etc/init/ims_rtp_daemon_legacy.rc \
+			/android/vendor/etc/init/imsdatadaemon.rc \
+			/android/vendor/etc/init/imsqmidaemon.rc \
+			/android/vendor/etc/init/imsrcsd.rc; do
+			if [ ! -f "$m68_rc" ]; then
+				echo "M68-WARN: missing $m68_rc" > /dev/kmsg
+				continue
+			fi
+			if ! mount --bind /m68-no-ril.rc "$m68_rc"; then
+				echo "M68-FATAL: failed to suppress $m68_rc" > /dev/kmsg
+			exec /bin/sh
+			fi
+		done
+		echo "M68: RIL and IMS quarantine active; qrtr-ns retained" > /dev/kmsg
+		;;
+esac
+
+# M101: reactivate media and DRM as arm64 services after M32DQ suppression.
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m101=1*)
+		if mount --bind /m101-mediaserver /android/system/bin/mediaserver &&
+		   mount --bind /m101-drmserver /android/system/bin/drmserver &&
+		   mount -t tmpfs -o mode=0755 tmpfs /android/system/lib64/hwasan &&
+		   cp -a /m101-media-lib64/. /android/system/lib64/hwasan/ &&
+		   mount --bind /m101-mediaserver.rc /android/system/etc/init/mediaserver.rc &&
+		   mount --bind /m101-drmserver.rc /android/system/etc/init/drmserver.rc &&
+		   mount --bind /m101-no-telephony.xml /android/vendor/etc/permissions/android.hardware.telephony.cdma.xml &&
+		   mount --bind /m101-no-telephony.xml /android/vendor/etc/permissions/android.hardware.telephony.gsm.xml &&
+		   mount --bind /m101-no-telephony.xml /android/vendor/etc/permissions/android.hardware.telephony.ims.xml &&
+		   mount --bind /m101-init.qcom.rc /android/vendor/etc/init/hw/init.qcom.rc &&
+		   mount --bind /m32ea-empty.rc /android/vendor/etc/init/android.hardware.sensors@1.0-service.rc &&
+		   mount --bind /m32ea-empty.rc /android/vendor/etc/init/android.hardware.drm@1.4-service.widevine.rc; then
+			echo "M101: arm64 media, dex2oat64, and no-modem load closure active" > /dev/kmsg
+		else
+			echo "M101-FATAL: media or telephony overlay failed" > /dev/kmsg
+			exec /bin/sh
+		fi
+		;;
+esac
+
+# M246: SPEC-CAMERA-02 C3/C5 — 64-bit camera HAL (libcamera softISP + HIDL
+# provider@2.4).  Rebased onto the FULL production ramdisk (m241-m245 lost
+# segments 2..28 of the concatenated cpio and with them Wi-Fi/blur/audio/
+# Vulkan staging).  Runs before the M190/M226 blocks below; all writes go
+# to the m96 vendor tmpfs.  Rollback = boot the m240 image.
+if [ -d /m246-camera-libs ]; then
+	if cp -a /m246-camera-libs/. /android/vendor/lib64/ &&
+	   cp /m246-camera.xml /android/vendor/etc/vintf/manifest/android.hardware.camera.provider@2.4-service.xml &&
+	   mount --bind /m246-provider-service /android/vendor/bin/hw/android.hardware.camera.provider@2.4-service &&
+	   mount --bind /m246-camera.rc /android/vendor/etc/init/android.hardware.camera.provider@2.4-service.rc; then
+		echo "M246: 64-bit camera HAL overlay active (libcamera + provider@2.4, full-prod ramdisk)" > /dev/kmsg
+	else
+		echo "M246-FATAL: camera HAL overlay failed" > /dev/kmsg
+		exec /bin/sh
+	fi
+fi
+
+# M99: close Audio Binder startup and restore read-only PDB isolation.
+case "$(cat /proc/cmdline)" in
+	*lk2nd.m99=audio-frp-gpuopp*)
+		echo "M99: audio binder, FRP isolation, and exact GPU OPP active" > /dev/kmsg
+		;;
+esac
+
+echo "M100: arm64-only ABI and single-zygote closure active" > /dev/kmsg
+
+# TB8703N-M190: Android Wi-Fi enablement (SPEC-WIFI-01 recipe, Android
+# userspace edition; live-proven m189 2026-08-16). The stock vendor tree
+# ships the WCNSS NV only as a dangling symlink into unmounted persist,
+# and the PIL images live on the NON-HLOS FAT, so wlan0 never appears and
+# the Settings toggle dies at wificond "No such device". Stage everything
+# (stock, on-device only) into a tmpfs over /vendor/firmware, then boot
+# the WCNSS remoteproc (a204000; adsp c200000 stays untouched). Every
+# step WARNs instead of killing the boot: Wi-Fi must never brick display.
+m190_modem_dev=
+m190_persist_dev=
+for uevent in /sys/class/block/mmcblk0p*/uevent; do
+	[ -f "$uevent" ] || continue
+	partname=$(sed -n 's/^PARTNAME=//p' "$uevent")
+	devname=$(sed -n 's/^DEVNAME=//p' "$uevent")
+	case "$partname" in
+		modem) m190_modem_dev="/dev/$devname" ;;
+		persist) m190_persist_dev="/dev/$devname" ;;
+	esac
+done
+if [ -n "$m190_modem_dev" ] && [ -n "$m190_persist_dev" ]; then
+	mkdir -p /m190-nonhlos /m190-persist /m190-fw
+	m190_ok=1
+	mount -t vfat -o ro "$m190_modem_dev" /m190-nonhlos || m190_ok=0
+	mount -t ext4 -o ro,noload "$m190_persist_dev" /m190-persist || m190_ok=0
+	if [ "$m190_ok" = 1 ]; then
+		cp -a /android/vendor/firmware/. /m190-fw/ || m190_ok=0
+		for f in mdt b00 b01 b02 b04 b06 b09 b10 b11 b12; do
+			cp "/m190-nonhlos/image/wcnss.$f" /m190-fw/ || m190_ok=0
+		done
+		rm -f /m190-fw/wlan/prima/WCNSS_qcom_wlan_nv.bin
+		cp /m190-persist/WCNSS_qcom_wlan_nv.bin \
+			/m190-fw/wlan/prima/WCNSS_qcom_wlan_nv.bin || m190_ok=0
+	fi
+	umount /m190-nonhlos 2>/dev/null
+	umount /m190-persist 2>/dev/null
+	if [ "$m190_ok" = 1 ] &&
+	   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/firmware &&
+	   cp -a /m190-fw/. /android/vendor/firmware/; then
+		rm -rf /m190-fw
+		# firmware_class.path=/vendor/firmware resolves in the CALLER's
+		# namespace: during the wrapper phase that is this initramfs
+		# root (the kernel's own auto-boot at ~1.7 s fails -2 exactly
+		# because of this). Bridge it with a symlink; switch_root
+		# removes it with the rest of rootfs.
+		ln -s /android/vendor /vendor
+		m190_started=0
+		for st in /sys/devices/platform/soc@0/a204000.remoteproc/remoteproc/remoteproc*/state; do
+			[ -f "$st" ] || continue
+			if echo start > "$st"; then
+				m190_started=1
+			fi
+		done
+		if [ "$m190_started" = 1 ]; then
+			# The WCNSS_CTRL NV download fires asynchronously ~0.7 s
+			# after rproc start (kworker, global root namespace).
+			# Hold the symlink window open until it has fired;
+			# switch_root right after "start" would race it.
+			sleep 3
+			echo "TB8703N-M190: WCNSS fw staged on /vendor/firmware tmpfs; rproc start issued" > /dev/kmsg
+		else
+			echo "TB8703N-M190-WARN: fw staged but a204000 remoteproc state node missing" > /dev/kmsg
+		fi
+	else
+		echo "TB8703N-M190-WARN: WCNSS fw staging failed; Wi-Fi stays off this boot" > /dev/kmsg
+	fi
+else
+	echo "TB8703N-M190-WARN: modem/persist partition not found; Wi-Fi stays off" > /dev/kmsg
+fi
+
+# TB8703N-M192: Android Bluetooth HALs (live-proven this session on m191a).
+# The stock vendor image has three gaps: (1) no AIDL IBluetoothHci service
+# (only the QTI HIDL 1.0 one, dead on mainline: no /dev/smd), (2) the
+# VINTF fragment bluetooth_audio.xml declares IBluetoothAudioProviderFactory
+# /default but no process registers it, so the stack's setup thread blocks
+# forever in waitForService and discovery silently queues behind it,
+# (3) IBluetoothHci/default is not declared at all. Fix: stage the AOSP
+# default HCI HAL (Linux MGMT user channel onto btqcomsmd hci0) plus a
+# tiny host binary for the on-device bluetooth.audio-impl library into a
+# tmpfs /vendor/odm (first in the vendor linker namespace search path),
+# declare IBluetoothHci via a manifest-fragment tmpfs, and replace the
+# dead QTI HIDL rc with one starting both services. All-or-nothing with
+# WARN fallback: Bluetooth must never brick display.
+m192_ok=1
+mkdir -p /m192-odm /m192-vintf
+cp -a /android/vendor/odm/. /m192-odm/ 2>/dev/null
+cp -a /android/vendor/etc/vintf/manifest/. /m192-vintf/ || m192_ok=0
+cp /m192-bluetooth-service-default.xml /m192-vintf/bluetooth-service-default.xml || m192_ok=0
+if [ "$m192_ok" = 1 ] &&
+   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/odm &&
+   cp -a /m192-odm/. /android/vendor/odm/ &&
+   mkdir -p /android/vendor/odm/bin/hw /android/vendor/odm/lib64 &&
+   cp /m192-bthci /android/vendor/odm/bin/hw/android.hardware.bluetooth-service.default &&
+   cp /m192-btaudio /android/vendor/odm/bin/hw/android.hardware.bluetooth.audio-service.tb8703n &&
+   chmod 755 /android/vendor/odm/bin/hw/android.hardware.bluetooth-service.default \
+	     /android/vendor/odm/bin/hw/android.hardware.bluetooth.audio-service.tb8703n &&
+   cp /m192-bluetooth-V1-ndk.so /android/vendor/odm/lib64/android.hardware.bluetooth-V1-ndk.so &&
+   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/etc/vintf/manifest &&
+   cp -a /m192-vintf/. /android/vendor/etc/vintf/manifest/ &&
+   mount --bind /m192-bt.rc /android/vendor/etc/init/android.hardware.bluetooth@1.0-service-qti.rc; then
+	rm -rf /m192-odm /m192-vintf
+	echo "TB8703N-M192: BT HCI + audio HALs staged on /vendor/odm tmpfs; VINTF declared" > /dev/kmsg
+else
+	echo "TB8703N-M192-WARN: BT HAL staging failed; Bluetooth stays off this boot" > /dev/kmsg
+fi
+
+# TB8703N-M220: production Vulkan binding (SPEC-VULKAN-01 m2xx-app).
+# Single-image milestone by contract: ro.hardware.vulkan=tb8703n, the ICD
+# at its production name, and the android.hardware.vulkan.* feature XML
+# set (version/level/compute, mirroring the upstream SwiftShader APEX
+# prebuilt manifest) all land in THIS one ramdisk overlay.  The cmdline
+# is at its 510/512-byte limit, so the block is unconditional: the m220
+# image itself is the experiment gate (volatile, one boot away from the
+# m206a baseline).  The loader resolves vulkan.tb8703n.so from the prop;
+# the m96 fallback name vulkan.msm8953.so is NOT shipped (no ambiguity).
+# PackageManager reads the XMLs from vendor/etc/permissions (tmpfs
+# re-pour of the effective contents, same pattern as the M192 VINTF
+# fragment — the M101 no-telephony binds are captured by the copy).
+m220_ok=1
+mkdir -p /m220-perm
+cp -a /android/vendor/etc/permissions/. /m220-perm/ || m220_ok=0
+cp /m220-vulkan-version.xml /m220-perm/android.hardware.vulkan.version.xml || m220_ok=0
+cp /m220-vulkan-level.xml /m220-perm/android.hardware.vulkan.level.xml || m220_ok=0
+cp /m220-vulkan-compute.xml /m220-perm/android.hardware.vulkan.compute.xml || m220_ok=0
+if [ "$m220_ok" = 1 ] &&
+   mount -t tmpfs -o mode=0755 tmpfs /android/vendor/etc/permissions &&
+   cp -a /m220-perm/. /android/vendor/etc/permissions/ &&
+   cp /m220-vulkan.tb8703n.so /android/vendor/lib64/hw/vulkan.tb8703n.so &&
+   chmod 0644 /android/vendor/lib64/hw/vulkan.tb8703n.so &&
+   mount --bind /m220-vendor-build.prop /android/vendor/build.prop; then
+	rm -rf /m220-perm
+	echo "TB8703N-M220: production Vulkan binding active (prop + ICD + feature XMLs, one image)" > /dev/kmsg
+else
+	echo "TB8703N-M220-FATAL: production Vulkan binding failed" > /dev/kmsg
+	exec /bin/sh
+fi
+
+# TB8703N-M226: persistent A16 global blur activation (SPEC-BLUR-01).
+# Stage the two boot helpers onto the vendor/lib64 tmpfs (created by the m96
+# block above; survives switch_root) so m32ch-init.rc can exec_start them:
+#   m226-gfxflip.sh    zygote-start: prop-area byte-flip of the libinit
+#                      ro.config.avoid_gfx_accel veto (m212-live mechanism)
+#   m226-sysui-bind.sh post-fs-data: sha-gated bind of the m217 blurflags
+#                      SystemUI over the stock APK before the first PM scan
+if [ -f /m226-gfxflip.sh ] && [ -f /m226-sysui-bind.sh ] &&
+   cp /m226-gfxflip.sh /android/vendor/lib64/m226-gfxflip.sh &&
+   cp /m226-sysui-bind.sh /android/vendor/lib64/m226-sysui-bind.sh &&
+   chmod 0755 /android/vendor/lib64/m226-gfxflip.sh /android/vendor/lib64/m226-sysui-bind.sh; then
+	echo "TB8703N-M226: blur activation helpers staged on vendor/lib64 tmpfs" > /dev/kmsg
+else
+	echo "TB8703N-M226-WARN: blur helper staging failed; blur stays hidden this boot" > /dev/kmsg
+fi
+
+echo "M32: force_ro=$(cat /sys/block/mmcblk0/force_ro)" > /dev/kmsg
+echo "M32: system=$system_dev vendor=$vendor_dev ro,noload" > /dev/kmsg
+echo "M32M: switch_root into real Android root as PID 1" > /dev/kmsg
+sync
+
+# Android first-stage init must create its own tmpfs /dev and labeled device
+# nodes.  Drop the diagnostic wrapper mounts before changing the real root.
+umount /dev 2>/dev/null || true
+umount /proc 2>/dev/null || true
+umount /sys 2>/dev/null || true
+exec /bin/switch_root /android /init

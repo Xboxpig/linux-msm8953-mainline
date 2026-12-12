@@ -1,0 +1,7 @@
+# M171 fstab. system/vendor stay wrapper-mounted (recoveryonly keeps fs_mgr
+# off them). userdata (p49, stock ext4, not FBE) is mounted by Android
+# mount_all per SPEC-DATA-01 M93 — the wrapper must never pre-mount it
+# (G2-PERSIST-DATA). No formattable/fileencryption flags: format is banned.
+/dev/block/by-name/system /system ext4 ro wait,recoveryonly
+/dev/block/by-name/vendor /vendor ext4 ro wait,recoveryonly
+/dev/block/mmcblk0p49 /data ext4 noatime,nosuid,nodev wait,check

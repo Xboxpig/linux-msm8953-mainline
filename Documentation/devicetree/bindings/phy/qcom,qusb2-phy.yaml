@@ -17,6 +17,9 @@ properties:
   compatible:
     oneOf:
       - items:
+          - const: lenovo,tb8703n-qusb2-phy
+          - const: qcom,msm8953-qusb2-phy
+      - items:
           - enum:
               - qcom,ipq6018-qusb2-phy
               - qcom,ipq8074-qusb2-phy

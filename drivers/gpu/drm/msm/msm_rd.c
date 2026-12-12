@@ -356,7 +356,13 @@ void msm_rd_dump_submit(struct msm_rd_state *rd, struct msm_gem_submit *submit,
 	char msg[256];
 	int i, n;
 
-	if (!rd->open)
+	/*
+	 * TB8703N-M168: the embedded-a530 arrangement publishes gpu_pdev only
+	 * at first open, after drm_dev_register(), so msm_rd_debugfs_init()
+	 * bails early and priv->rd/priv->hangrd stay NULL.  Every unguarded
+	 * caller (gem_submit fastpath, hang dump) then oopses on rd->open.
+	 */
+	if (!rd || !rd->open)
 		return;
 
 	mutex_lock(&rd->write_lock);

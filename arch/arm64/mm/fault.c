@@ -21,8 +21,10 @@
 #include <linux/page-flags.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/debug.h>
+#include <linux/string.h>
 #include <linux/highmem.h>
 #include <linux/perf_event.h>
+#include <linux/tb8703n-boot-marker.h>
 #include <linux/pkeys.h>
 #include <linux/preempt.h>
 #include <linux/hugetlb.h>
@@ -54,6 +56,88 @@ struct fault_info {
 
 static const struct fault_info fault_info[];
 static struct fault_info debug_fault_info[];
+
+static atomic_t tb8703n_compat_fault_count = ATOMIC_INIT(0);
+
+static void tb8703n_trace_compat_fault(unsigned long addr, unsigned long esr,
+				      struct pt_regs *regs, int si_code,
+				      vm_fault_t fault)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *far_vma = NULL, *pc_vma = NULL, *sp_vma = NULL;
+	struct vm_area_struct *prev_vma = NULL;
+	unsigned long pc = instruction_pointer(regs);
+	unsigned long sp = user_stack_pointer(regs);
+	unsigned long far_start = 0, far_end = 0, far_flags = 0;
+	unsigned long pc_start = 0, pc_end = 0, pc_flags = 0;
+	unsigned long sp_start = 0, sp_end = 0, sp_flags = 0;
+	unsigned long far_pgoff = 0, prev_end = 0, prev_flags = 0;
+	unsigned long stack_rlim = task_rlimit(current, RLIMIT_STACK);
+	u64 svc_ts = current->thread.tb8703n_compat_svc_ts_ns;
+	u64 now_ns = ktime_get_mono_fast_ns();
+	u64 svc_age_us = 0;
+	u32 svc_pid = current->thread.tb8703n_compat_svc_pid;
+	char pc_file[48] = "-";
+	int sample;
+
+	if (svc_pid == task_pid_nr(current) && now_ns >= svc_ts)
+		svc_age_us = div_u64(now_ns - svc_ts, NSEC_PER_USEC);
+	else
+		svc_pid = 0;
+
+	if (!compat_user_mode(regs) ||
+	    (!strstr(saved_command_line, "lk2nd.compat_fault_trace=1") &&
+	     !strstr(saved_command_line, "lk2nd.m32bo=host-key")))
+		return;
+
+	sample = atomic_inc_return(&tb8703n_compat_fault_count);
+	if (sample > 64)
+		return;
+
+	if (mm && mmap_read_trylock(mm)) {
+		far_vma = find_vma_prev(mm, addr, &prev_vma);
+		pc_vma = find_vma(mm, pc);
+		sp_vma = find_vma(mm, sp);
+		if (far_vma) {
+			far_start = far_vma->vm_start;
+			far_end = far_vma->vm_end;
+			far_flags = far_vma->vm_flags;
+			far_pgoff = far_vma->vm_pgoff;
+		}
+		if (prev_vma) {
+			prev_end = prev_vma->vm_end;
+			prev_flags = prev_vma->vm_flags;
+		}
+		if (pc_vma) {
+			pc_start = pc_vma->vm_start;
+			pc_end = pc_vma->vm_end;
+			pc_flags = pc_vma->vm_flags;
+			if (pc_vma->vm_file)
+				strscpy(pc_file,
+					pc_vma->vm_file->f_path.dentry->d_name.name,
+					sizeof(pc_file));
+		}
+		if (sp_vma) {
+			sp_start = sp_vma->vm_start;
+			sp_end = sp_vma->vm_end;
+			sp_flags = sp_vma->vm_flags;
+		}
+		mmap_read_unlock(mm);
+	}
+
+	pr_err("TB8703N-COMPAT-FAULT: n=%d pid=%d comm=%s code=%d fault=%08x far=%08lx pc=%08lx sp=%08lx lr=%08llx fp=%08llx r4=%08llx r5=%08llx r6=%08llx r7=%08llx r8=%08llx r9=%08llx r10=%08llx esr=%08lx far_vma=%08lx-%08lx/%08lx pgoff=%08lx prev_end=%08lx/%08lx rlim=%08lx pc_vma=%08lx-%08lx/%08lx file=%s sp_vma=%08lx-%08lx/%08lx last_svc_pid=%u last_nr=%u last_pc=%08lx last_sp=%08lx last_delta=%lx age_us=%llu\n",
+	       sample, task_pid_nr(current), current->comm, si_code, fault, addr, pc,
+	       sp, regs->compat_lr, regs->regs[11], regs->regs[4], regs->regs[5],
+	       regs->regs[6], regs->regs[7], regs->regs[8], regs->regs[9],
+	       regs->regs[10], esr, far_start, far_end, far_flags, far_pgoff, prev_end,
+	       prev_flags, stack_rlim, pc_start, pc_end, pc_flags, pc_file,
+	       sp_start, sp_end, sp_flags, svc_pid,
+	       svc_pid ? current->thread.tb8703n_compat_svc_nr : 0,
+	       svc_pid ? current->thread.tb8703n_compat_svc_pc : 0,
+	       svc_pid ? current->thread.tb8703n_compat_svc_sp : 0,
+	       svc_pid ? current->thread.tb8703n_compat_svc_delta : 0,
+	       svc_age_us);
+}
 
 static inline const struct fault_info *esr_to_fault_info(unsigned long esr)
 {
@@ -679,6 +763,8 @@ bad_area:
 	 */
 	if (!user_mode(regs))
 		goto no_context;
+
+	tb8703n_trace_compat_fault(addr, esr, regs, si_code, fault);
 
 	if (fault & VM_FAULT_OOM) {
 		/*

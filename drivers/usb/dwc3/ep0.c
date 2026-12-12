@@ -823,6 +823,7 @@ static int dwc3_ep0_std_request(struct dwc3 *dwc, struct usb_ctrlrequest *ctrl)
 static void dwc3_ep0_inspect_setup(struct dwc3 *dwc,
 		const struct dwc3_event_depevt *event)
 {
+	static atomic_t tb8703n_setup_count = ATOMIC_INIT(0);
 	struct usb_ctrlrequest *ctrl = (void *) dwc->ep0_trb;
 	int ret = -EINVAL;
 	u32 len;
@@ -850,6 +851,14 @@ static void dwc3_ep0_inspect_setup(struct dwc3 *dwc,
 
 	if (ret == USB_GADGET_DELAYED_STATUS)
 		dwc->delayed_status = true;
+
+	if (dwc3_tb8703n_trace_active() &&
+	    atomic_inc_return(&tb8703n_setup_count) <= 128)
+		dev_err(dwc->dev,
+			 "TB8703N-DWC3: setup type=%#02x req=%#02x value=%#04x index=%#04x len=%u ret=%d state=%u\n",
+			 ctrl->bRequestType, ctrl->bRequest,
+			 le16_to_cpu(ctrl->wValue), le16_to_cpu(ctrl->wIndex),
+			 len, ret, dwc->gadget->state);
 
 out:
 	if (ret < 0)

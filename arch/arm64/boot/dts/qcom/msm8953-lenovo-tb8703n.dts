@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lenovo Tab 3 8 Plus (TB-8703N) M1 bring-up DTS.
+ *
+ * This deliberately describes only the boot-critical delta from msm8953.dtsi.
+ * Hardware peripherals remain disabled until their electrical configuration is
+ * extracted and validated independently.
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+
+#include "msm8953.dtsi"
+#include "pm8953.dtsi"
+#include "pmi8950.dtsi"
+#include "pmi8950.dtsi"
+
+/ {
+	model = "Lenovo Tab 3 8 Plus (TB-8703N)";
+	compatible = "lenovo,tb8703n", "qcom,msm8953";
+	chassis-type = "tablet";
+	qcom,msm-id = <293 0>;
+	qcom,board-id = <8 0>;
+
+	/*
+	 * m149a: stock speaker path (TASK-AUD-02 m139a verdict) = PMIC codec
+	 * HPH DACs into two GPIO-gated external mono PAs (stock DT
+	 * qcom,spk_ext_pa_l = tlmm 6, qcom,spk_ext_pa_r = tlmm 134; no i2c
+	 * control, so simple-audio-amplifier suffices). hs/rec switches
+	 * (tlmm 91/63) deferred to the jack phase.
+	 */
+	spk_amp_l: audio-amplifier-l {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Speaker Amp L";
+	};
+
+	spk_amp_r: audio-amplifier-r {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&tlmm 134 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Speaker Amp R";
+	};
+
+	battery: battery {
+		compatible = "simple-battery";
+
+		/* TB8703N stock profiles identify the fitted pack as 4250 mAh. */
+		charge-full-design-microamp-hours = <4250000>;
+		charge-term-current-microamp = <100000>;
+		constant-charge-current-max-microamp = <1200000>;
+		voltage-min-design-microvolt = <3500000>;
+		voltage-max-design-microvolt = <4350000>;
+	};
+
+	/*
+	 * M85: stock running DT wires volume-up to TLMM gpio85 (active low,
+	 * wakeup-capable); power key and volume-down are PM8953 PON kpdpwr and
+	 * resin (see &pm8953_resin below).
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&tb8703n_gpio_key_default>;
+
+		key-volume-up {
+			label = "Volume Up";
+			gpios = <&tlmm 85 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+
+	reserved-memory {
+		ramoops@8ee00000 {
+			compatible = "ramoops";
+			reg = <0x0 0x8ee00000 0x0 0x80000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x15000>;
+			record-size = <0x5000>;
+			pmsg-size = <0x20000>;
+		};
+
+		/*
+		 * TB8703N-M195/M197: scanout buffers for tear-free page
+		 * flips on the preserved lk2nd simplefb path.  Same no-map
+		 * WC-mapped contract as the lk2nd framebuffer itself; the
+		 * MDP fetches it by PA through the M185 IDENTITY domain.
+		 * Three 0x900000 slots (each covers the 4864*1920 GPU
+		 * render target), exported as dma-bufs so Freedreno renders
+		 * straight into scannable memory (zero-copy client targets).
+		 */
+		tb8703n-fb2@93200000 {
+			reg = <0x0 0x93200000 0x0 0x1b00000>;
+			no-map;
+		};
+
+		/*
+		 * TB8703N-M200: app-buffer slot pool for the mini-HWC
+		 * single-fullscreen-layer direct-flip path.  0x900000
+		 * slots; fullscreen app render targets are imported from
+		 * here so the flip driver can scan them out directly and
+		 * skip the SF GLES composition pass.  Plain RAM region
+		 * distinct from every firmware reservation (gap above
+		 * zap@95000000 is too small; this sits in the free range
+		 * past the firmware block, still < 4 GiB so the 32-bit
+		 * SSPP SRC0_ADDR can fetch it).
+		 *
+		 * TB8703N-M201: grown 3 -> 6 slots (0x1b00000 ->
+		 * 0x3600000).  m200c live evidence: the 3-slot pool is
+		 * contested - launcher/systemui fullscreen targets hold
+		 * slots, so a NEW fullscreen app often gets only 0..2 of
+		 * its 3 BufferQueue buffers in carveout and engagement
+		 * stays partial.  Six slots let one fullscreen app hold a
+		 * full triple-buffer set alongside the residents.
+		 *
+		 * TB8703N-M201B: 6 -> 12 slots (0x6c00000).  m201a live
+		 * evidence: residents (launcher triple set + wake-path
+		 * transients) still held 4 of 6 slots, so a foreground
+		 * single-fullscreen-layer surface got only 2 of its 3
+		 * buffers -> per-frame mixed engagement remained.  Twelve
+		 * slots also pre-provision the M202 multi-plane path
+		 * (home screen: app 3 + wallpaper 2 + status 2 + nav 2).
+		 * MemAvailable on m201a was 1.25 GiB; +54 MiB is 2%.
+		 *
+		 * TB8703N-M203B: 12 -> 18 slots (0xa200000).  m202c live
+		 * evidence: with the M202B full-width gate the residents
+		 * are bars(6) + launcher(3) + app(3) = 12 exactly; any
+		 * extra full-width surface (IME, shade, transitions)
+		 * overflowed to GEM, leaving mixed BufferQueues that made
+		 * the multi-flip disengage every 2nd-3rd frame (33
+		 * notcarveout rejects per 65 engaged frames in a scroll).
+		 * 18 slots add headroom for IME + shade + one transient.
+		 */
+		tb8703n-fb3@a0000000 {
+			reg = <0x0 0xa0000000 0x0 0xa200000>;
+			no-map;
+		};
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	chosen {
+		/*
+		 * TB8703N-D3A (SPEC-DISPLAY-03 d3-a): declarative simplefb
+		 * keepalive, mirroring upstream sdm450-lenovo-tbx605f.dts.
+		 * simplefb holds the MDSS GDSC + the 7 MDSS clocks across
+		 * clk_disable_unused()/genpd cleanup so the bootloader
+		 * scanout survives without the imperative claims.
+		 *
+		 * d3-a is ADDITIVE: M176/M179/M184/M201D stay in place; the
+		 * ladder removes them one per level only after this node
+		 * proves it holds the keepalive on silicon.
+		 *
+		 * No reg/width/height/stride/format on purpose: lk2nd's
+		 * lk2nd.pass-simplefb path finds this node by compatible and
+		 * fills them from the live scanout (reuse path preserves
+		 * clocks/power-domains). No static cont-splash reservation
+		 * here either (G1-CONT-SPLASH; lk2nd creates it).
+		 */
+		framebuffer@90001000 {
+			compatible = "simple-framebuffer";
+			power-domains = <&gcc MDSS_GDSC>;
+			clocks = <&gcc GCC_MDSS_AHB_CLK>,
+				 <&gcc GCC_MDSS_AXI_CLK>,
+				 <&gcc GCC_MDSS_VSYNC_CLK>,
+				 <&gcc GCC_MDSS_MDP_CLK>,
+				 <&gcc GCC_MDSS_BYTE0_CLK>,
+				 <&gcc GCC_MDSS_PCLK0_CLK>,
+				 <&gcc GCC_MDSS_ESC0_CLK>;
+		};
+	};
+};
+
+&{/memory@10000000} {
+	/* Exported from the running stock 4.9 DTB. */
+	reg = <0x0 0x40000000 0x0 0x40000000>,
+	      <0x0 0x80000000 0x0 0x80000000>;
+};
+
+/*
+ * lk2nd.pass-simplefb creates this reservation from the live MDP scanout.
+ * Keeping msm8953.dtsi's placeholder makes lk2nd stop at FDT_ERR_EXISTS
+ * before it can add the corresponding /chosen/framebuffer node.
+ */
+/delete-node/ &cont_splash_mem;
+
+&hsusb_phy {
+	compatible = "lenovo,tb8703n-qusb2-phy", "qcom,msm8953-qusb2-phy";
+	vdd-supply = <&pm8953_l3>;
+	vdda-pll-supply = <&pm8953_l7>;
+	vdda-phy-dpdm-supply = <&pm8953_l13>;
+
+	status = "okay";
+};
+
+&mdss {
+	/*
+	 * M102 supplies the missing DRM fbdev client so the DPU/DSI path can probe
+	 * the fixed panel mode and perform an atomic takeover from lk2nd simplefb.
+	 */
+	status = "okay";
+};
+
+/*
+ * AUO NT51021 topology transcribed from the running stock DTB. The panel has
+ * no separate reset line: GPIO61 gates the LCD and GPIO46 gates its DCS
+ * backlight. The stock mdss_dsi_active state also drives GPIO59 high; it is
+ * an unconsumed auxiliary panel enable and must remain asserted while DRM
+ * owns the display. MIPI commands and the exact 1200x1920 timing live in the
+ * panel driver so that the host DT remains standard DRM graph topology.
+ */
+&mdss_dsi0 {
+	vdda-supply = <&pm8953_s3>;
+	vddio-supply = <&pm8953_l6>;
+	status = "okay";
+
+	panel: panel@0 {
+		compatible = "lenovo,tb8703n-auont51021";
+		reg = <0>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&tb8703n_panel_enable_active>;
+		panel-enable-gpios = <&tlmm 61 GPIO_ACTIVE_HIGH>;
+		backlight-enable-gpios = <&tlmm 46 GPIO_ACTIVE_HIGH>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi0_phy {
+	vcca-supply = <&pm8953_l3>;
+	status = "okay";
+};
+
+/*
+ * M103: Adreno 506. The signed zap firmware (a506_zap.*, extracted from this
+ * tablet's stock vendor image) ships in the M103 initramfs at /lib/firmware/,
+ * matching msm8953.dtsi's default zap firmware-name "a506_zap.mdt".
+ */
+&gpu {
+	status = "okay";
+};
+
+/*
+ * TB8703N-OC1 (run-20260819-oc-tune): GPU overclock ladder above the fused
+ * 650 MHz ceiling.  685/725 are the m198a-proven rows (CCF-verified on this
+ * die, zero faults, <=43 C); 760/800 are this campaign's exploration rows
+ * (gcc ftbl_gfx3d_clk_src gains matching GPLL3/2 entries).  All at the same
+ * rpmpd TURBO corner as 650 - there is no over-voltage surface for the GPU
+ * on this board (adreno on a dummy regulator; VDDCX TURBO is the max RPM
+ * corner).  Boot behavior is unchanged: the init.rc pins min=max=650 at
+ * boot; OC engages only via explicit sysfs writes in a controlled session.
+ */
+&gpu_opp_table {
+	opp-685000000 {
+		opp-hz = /bits/ 64 <685000000>;
+		opp-supported-hw = <0xff>;
+		opp-avg-kBps = <0>, <50000>;
+		opp-peak-kBps = <7449600>, <500000>;
+		required-opps = <&rpmpd_opp_turbo>;
+	};
+
+	opp-725000000 {
+		opp-hz = /bits/ 64 <725000000>;
+		opp-supported-hw = <0xff>;
+		opp-avg-kBps = <0>, <50000>;
+		opp-peak-kBps = <7449600>, <500000>;
+		required-opps = <&rpmpd_opp_turbo>;
+	};
+
+	opp-760000000 {
+		opp-hz = /bits/ 64 <760000000>;
+		opp-supported-hw = <0xff>;
+		opp-avg-kBps = <0>, <50000>;
+		opp-peak-kBps = <7449600>, <500000>;
+		required-opps = <&rpmpd_opp_turbo>;
+	};
+
+	opp-800000000 {
+		opp-hz = /bits/ 64 <800000000>;
+		opp-supported-hw = <0xff>;
+		opp-avg-kBps = <0>, <50000>;
+		opp-peak-kBps = <7449600>, <500000>;
+		required-opps = <&rpmpd_opp_turbo>;
+	};
+
+};
+
+&rpm_requests {
+	regulators {
+		compatible = "qcom,rpm-pm8953-regulators";
+		vdd_s3-supply = <&vph_pwr>;
+		vdd_s4-supply = <&vph_pwr>;
+		vdd_l2_l3-supply = <&pm8953_s3>;
+		vdd_l4_l5_l6_l7_l16_l19-supply = <&pm8953_s4>;
+		vdd_l8_l11_l12_l13_l14_l15-supply = <&vph_pwr>;
+		vdd_l9_l10_l17_l18_l22-supply = <&vph_pwr>;
+		vdd_l23-supply = <&pm8953_s3>;
+
+		pm8953_s3: s3 {
+			regulator-min-microvolt = <1224000>;
+			regulator-max-microvolt = <1224000>;
+		};
+
+		pm8953_s4: s4 {
+			regulator-min-microvolt = <1896000>;
+			regulator-max-microvolt = <2048000>;
+		};
+
+		pm8953_l3: l3 {
+			regulator-min-microvolt = <925000>;
+			regulator-max-microvolt = <925000>;
+			regulator-allow-set-load;
+		};
+
+		pm8953_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+		};
+
+		pm8953_l6: l6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+		};
+
+		pm8953_l8: l8 {
+			regulator-min-microvolt = <2900000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		/*
+		 * m144a: WCNSS iris rails (stock DT: vddpa 3.3 V, vddrfa 1.3 V —
+		 * identical to msm8953-lenovo-kuntao, same PMIC group supplies).
+		 */
+		pm8953_l9: l9 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3300000>;
+		};
+
+		pm8953_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3125000>;
+		};
+
+		/*
+		 * TB8703N-M233 camera rails (stock voltages): l17 = rear AF VCM
+		 * 2.85 V, l22 = sensor analog 2.8 V, l23 = sensor digital core
+		 * 1.2 V (front stock asks 1.175 V - within OV5695 dvdd
+		 * tolerance; the sensor drivers only enable, never set).
+		 */
+		pm8953_l17: l17 {
+			regulator-min-microvolt = <2850000>;
+			regulator-max-microvolt = <2850000>;
+		};
+
+		pm8953_l19: l19 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1350000>;
+		};
+
+		pm8953_l22: l22 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+		};
+
+		pm8953_l23: l23 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+	};
+};
+
+/*
+ * m144a: WCNSS (pronto) + wcn36xx enable. Everything else lives in
+ * msm8953.dtsi; iris model confirmed qcom,wcn3660b (TASK-WIFI-01 m138a:
+ * stock DT rail set 1.8/1.3/3.3/1.8 V == in-tree kuntao). Firmware
+ * (wcnss.mdt/.b* pas-id 6 + NV) is staged at runtime from the ro-mounted
+ * NON-HLOS/persist partitions — not in the ramdisk.
+ */
+/*
+ * m147a: ADSP (lpass) PIL enable — kuntao pattern, driver defaults
+ * (adsp.mdt, pas-id 1, cx proxy domain via rpmpd). Firmware staged at
+ * runtime from the ro-mounted NON-HLOS partition, same flow as wcnss.
+ */
+&lpass {
+	status = "okay";
+};
+
+/*
+ * m149a: qdsp6 sound card. Base dai-links/routing come from msm8953.dtsi;
+ * board adds the two speaker PAs (HPH_L/R -> amp INL/INR) and the cdc pdm
+ * pinctrl (mido pattern).
+ */
+&sound_card {
+	model = "lenovo-tb8703n";
+
+	aux-devs = <&spk_amp_l>, <&spk_amp_r>;
+	audio-routing =
+		"Speaker Amp L INL", "HPH_L",
+		"Speaker Amp R INR", "HPH_R",
+		"AMIC1", "MIC BIAS External1",
+		"AMIC2", "MIC BIAS Internal2",
+		"AMIC3", "MIC BIAS External1",
+		"MM_DL1", "MultiMedia1 Playback",
+		"MM_DL3", "MultiMedia3 Playback",
+		"MM_DL4", "MultiMedia4 Playback",
+		"MultiMedia2 Capture", "MM_UL2";
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&cdc_pdm_lines_act &cdc_pdm_lines_2_act &cdc_pdm_comp_lines_act>;
+	pinctrl-1 = <&cdc_pdm_lines_sus &cdc_pdm_lines_2_sus &cdc_pdm_comp_lines_sus>;
+
+	status = "okay";
+};
+
+/* m149a: pm8953 analog codec — standard msm8953 rail mapping (l5/s4/l13). */
+&wcd_codec {
+	vdd-cdc-io-supply = <&pm8953_l5>;
+	vdd-cdc-tx-rx-cx-supply = <&pm8953_s4>;
+	vdd-micbias-supply = <&pm8953_l13>;
+
+	status = "okay";
+};
+
+/* TB8703N-M191: BD address for btqcomsmd (HCI_QUIRK_USE_BDADDR_PROPERTY;
+ * without it the controller stays unconfigured and the MGMT index list is
+ * empty). Locally administered, serial-derived like the wcn36xx WiFi MAC
+ * (02:00:44:27:BE:A3); BT uses ...:A4. DT stores the address LSB-first. */
+&wcnss_bt {
+	local-bd-address = [ a4 be 27 44 00 02 ];
+};
+
+&wcnss {
+	vddpx-supply = <&pm8953_l5>;
+
+	status = "okay";
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3660b";
+
+	vddxo-supply = <&pm8953_l7>;
+	vddrfa-supply = <&pm8953_l19>;
+	vddpa-supply = <&pm8953_l9>;
+	vdddig-supply = <&pm8953_l5>;
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&usb3_dwc3 {
+	dr_mode = "peripheral";
+};
+
+/*
+ * The tablet has the PMI8950 companion PMIC at SPMI USID 2/3.  qcom_fg needs
+ * the charger power_supply for health/status and supplies SOC/current/voltage
+ * directly from the fuel-gauge SRAM.
+ */
+/*
+ * M104b/c: SMBCHG-Lite charger, wired like msm8953-motorola-potter /
+ * sdm450-lenovo-tbx605f (fg + charger enabled together, monitored-battery
+ * only). extcon is provided but deliberately NOT consumed by &usb3 yet —
+ * dwc3 stays fixed peripheral to protect the working USB gadget (m105+).
+ * Historical M58T "blocks Android boot" note predates the discovery that
+ * CONFIG_SPMI was entirely absent from the kernel config at the time.
+ */
+&pmi8950_smbcharger {
+	monitored-battery = <&battery>;
+	status = "okay";
+};
+
+/*
+ * M104: fuel gauge first (read-mostly). power-supplies deliberately omitted
+ * in the fg-only variant — qcom_fg would -EPROBE_DEFER forever against a
+ * disabled charger (devm_power_supply_get_by_phandle).
+ */
+&pmi8950_fg {
+	monitored-battery = <&battery>;
+	power-supplies = <&pmi8950_smbcharger>;
+	status = "okay";
+};
+
+/* M85: PON RESIN carries volume-down on the stock TB8703N DT (code 114). */
+&pm8953_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+/*
+ * TB8703N-M229: rear camera flash LED as a plain torch
+ * (/sys/class/leds/led:torch_0, 15 levels x ~13.3 mA, stock torch = 120 mA
+ * = level 9).  qpnp-flash-led v1 @ SPMI 0xd300, stock-mirrored register
+ * sequence, torch draws from VPH_PWR (no charger boost involvement).
+ */
+&pmi8950_flash {
+	status = "okay";
+};
+
+/*
+ * TB8703N-M233 (SPEC-CAMERA-02 C1): mainline camera enablement.
+ *
+ * Stock running-DT truth (phandles resolved in run-20260820-camera-hal3-gcam):
+ * rear Sony IMX219 (Qtech FX219AQ) on CCI master0 @7-bit 0x10, CSIPHY0/CSID0,
+ * MCLK0 (gpio26) 24 MHz, reset tlmm39, AF VCM @7-bit 0x0c on vaf=l17; front
+ * OmniVision OV5695 (Qtech F5695AK) on CCI master1 @7-bit 0x10, CSIPHY2/CSID2,
+ * MCLK1 (gpio27 - the stock "CAMIF_MCLK2" label is a misnomer, pinctrl is
+ * cam_sensor_mclk1), reset tlmm129.  Rails: vana=l22 2.8V, vdig=l23 1.2V,
+ * vio=l6 1.8V, CSI analog = pm8953_s3 (stock qcom,mipi-csi-vdd-supply).
+ * Wiring pattern follows in-tree msm8953-xiaomi-mido.dts (same SoC, same
+ * camss/CCI topology, community-validated).
+ */
+&camss {
+	vdda-supply = <&pm8953_s3>;
+
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&imx219_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+
+			csiphy2_ep: endpoint {
+				clock-lanes = <7>;
+				/* OV02A10 is a 1-lane sensor (TB8703N-M236). */
+				data-lanes = <0>;
+				remote-endpoint = <&ov02a10_ep>;
+			};
+		};
+	};
+};
+
+&cci {
+	pinctrl-names = "default";
+	pinctrl-0 = <&cci0_default>,
+		    <&cci1_default>,
+		    <&camss_mclk0_default>,
+		    <&camss_mclk1_default>;
+
+	status = "okay";
+};
+
+&cci_i2c0 {
+	/* Rear camera: 8 MP Sony IMX219, 2-lane MIPI CSI-2 into CSIPHY0. */
+	camera-sensor@10 {
+		compatible = "sony,imx219";
+		reg = <0x10>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		/* imx219 requires clk_get_rate() == 24 MHz at probe. */
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		VANA-supply = <&pm8953_l22>;
+		VDIG-supply = <&pm8953_l6>;
+		VDDL-supply = <&pm8953_l23>;
+
+		reset-gpios = <&tlmm 39 GPIO_ACTIVE_HIGH>;
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			imx219_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	/*
+	 * Rear AF voice-coil (stock 8-bit 0x18 = 7-bit 0x0c; stock camera XML
+	 * names it "dw9718s").  The dw9719 driver is the register-compatible
+	 * mainline candidate and probes with a chip-id check, which doubles
+	 * as part identification (TB8703N-M234).
+	 */
+	vcm@c {
+		compatible = "dongwoon,dw9719";
+		reg = <0x0c>;
+
+		vdd-supply = <&pm8953_l17>;
+	};
+};
+
+&cci_i2c1 {
+	/*
+	 * Front camera: OmniVision OV02A10 (2 MP), 1-lane MIPI CSI-2 into
+	 * CSIPHY2.
+	 *
+	 * TB8703N-M236 identification: the stock camera XML lists ov5695,
+	 * but powered-bus fingerprinting (camtool over i2c-dev, m235 boot)
+	 * read chip-id regs 0x02/0x03 = 0x25/0x09 = 0x2509 = OV02A10 at
+	 * 7-bit 0x3d - the ov02a10 default address.  The module is a
+	 * different stock SKU option than the XML default.
+	 *
+	 * TB8703N-M234 autopsy: the chip ACKs only while GPIO129 is
+	 * physically LOW, so the pin is the PD pad (powerdown, asserted =
+	 * physical HIGH = GPIO_ACTIVE_HIGH).  There is no separate reset
+	 * line on this module (single control GPIO in the stock DT);
+	 * reset-gpios is optional after the TB8703N-M236 driver change.
+	 */
+	camera-sensor@3d {
+		compatible = "ovti,ov02a10";
+		reg = <0x3d>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		clock-names = "eclk";
+		clock-frequency = <24000000>;
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		avdd-supply = <&pm8953_l22>;
+		dovdd-supply = <&pm8953_l6>;
+		dvdd-supply = <&pm8953_l23>;
+
+		powerdown-gpios = <&tlmm 129 GPIO_ACTIVE_HIGH>;
+
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			ov02a10_ep: endpoint {
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <390000000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+/* M34a: isolate the first known TLMM register read during gpiochip setup.
+ * G1-TLMM-SKIPGPIO: do not remove this property while PINCTRL_MSM8953=y
+ * (M33b synchronous external abort). */
+&tlmm {
+	qcom,skip-gpio-get-direction;
+
+	tb8703n_gpio_key_default: tb8703n-gpio-key-default-state {
+		pins = "gpio85";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/* Exact active electrical configuration from the stock running DT. */
+	tb8703n_ts_int_active: tb8703n-ts-int-active-state {
+		pins = "gpio65";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	tb8703n_ts_reset_active: tb8703n-ts-reset-active-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	tb8703n_ts_power_active: tb8703n-ts-power-active-state {
+		pins = "gpio131";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	tb8703n_panel_enable_active: tb8703n-panel-enable-active-state {
+		pins = "gpio46", "gpio59", "gpio61";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+};
+
+/*
+ * HX8529-F65 touchscreen topology from the stock TB8703N device tree.
+ *
+ * M35 enables the exact stock-derived HX852xF topology after M34b proved the
+ * I2C3 pinctrl/QUP path. This is a temporary-boot hardware probe only.
+ *
+ * G1-I2C-SSC: do NOT enable &i2c_4 (78b8000) or &i2c_6 (7af6000). Bus-only
+ * and PIO both hang the SoC before USB. Safe buses: this i2c_3, plus i2c_5
+ * and i2c_8 (scanned). See autodev_stack/BOOT_HARD_GATES.md.
+ */
+&i2c_3 {
+	clock-frequency = <400000>;
+	status = "okay";
+	/* M37: emit raw QUP state if the stock-address Himax transfer times out. */
+	qcom,tb8703n-i2c-trace;
+
+	touchscreen@48 {
+		compatible = "himax,hx852xf";
+		reg = <0x48>;
+		status = "okay";
+		pinctrl-names = "default";
+		pinctrl-0 = <&tb8703n_ts_int_active
+				     &tb8703n_ts_reset_active
+				     &tb8703n_ts_power_active>;
+		/* M38: work around QUP v2 repeated-start read completion failure. */
+		himax,split-read-transfer;
+		/*
+		 * GPIO65 events have not reached input on the mainline path.
+		 * Keep event reads alive while IRQ ownership is diagnosed.
+		 */
+		himax,poll-interval-ms = <25>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <65 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+		vcc_i2c-supply = <&pm8953_l6>;
+
+		touchscreen-size-x = <1200>;
+		touchscreen-size-y = <1920>;
+	};
+};
+
+&sdhc_1 {
+	/* Keep the bootloader's SDC1 mux until MSM8953 TLMM is safe to access. */
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	/delete-property/ pinctrl-1;
+	/delete-property/ mmc-hs400-1_8v;
+	/delete-property/ mmc-ddr-1_8v;
+
+	vmmc-supply = <&pm8953_l8>;
+	vqmmc-supply = <&pm8953_l5>;
+	/* M69: M30 established HS200 enumeration; use the highest SDC1 OPP. */
+	mmc-hs200-1_8v;
+	no-mmc-hs400;
+	/*
+	 * TB8703N-OC4 (run-20260819-oc-tune): raise the HS200 bus clock from
+	 * the convenient 192 MHz divider to the JEDEC HS200 ceiling, 200 MHz
+	 * (gcc gains a GPLL0/4 row; sdhc1_opp_table gains a 200 MHz OPP at
+	 * the same NOM corner).  In-spec for the card (HBG4a2, HS200 class
+	 * 200 MHz); tuning + CRC counters watched in the OC4 session.
+	 */
+	max-frequency = <200000000>;
+	/delete-property/ sdhci-caps-mask;
+	disable-wp;
+	status = "okay";
+};
+
+&soc {
+	watchdog@b017000 {
+		compatible = "qcom,kpss-wdt";
+		reg = <0x0b017000 0x1000>;
+		clocks = <&sleep_clk>;
+		interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
+		timeout-sec = <30>;
+	};
+};

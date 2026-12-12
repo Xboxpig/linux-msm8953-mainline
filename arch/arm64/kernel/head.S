@@ -72,6 +72,79 @@
 
 	.section ".idmap.text","a"
 
+	/* Redundant breadcrumbs tolerate 0-to-1 DRAM decay across warm reset. */
+	.macro tb8703n_boot_mark stage
+		movz	x9, #0
+		movk	x9, #0xbfe8, lsl #16
+		movz	w10, #\stage
+		movk	w10, #0x4d31, lsl #16
+		mvn	w12, w10
+		mov	w11, #8
+.Ltb8703n_mark_direct_\@:
+		str	w10, [x9], #4
+		subs	w11, w11, #1
+		b.ne	.Ltb8703n_mark_direct_\@
+		mov	w11, #8
+.Ltb8703n_mark_inverse_\@:
+		str	w12, [x9], #4
+		subs	w11, w11, #1
+		b.ne	.Ltb8703n_mark_inverse_\@
+		dmb	sy
+	.endm
+
+	/* Re-arm APPS WDT after scm_elexec_call, which may clear LK state. */
+	.macro tb8703n_arm_watchdog
+		movz	x9, #0x7000
+		movk	x9, #0x0b01, lsl #16
+		mov	w10, #0
+		str	w10, [x9, #4]
+		mov	w10, #1
+		str	w10, [x9, #8]
+		/* Leave enough time for slow initcalls while retaining recovery. */
+		movz	w10, #0x7fb5
+		movk	w10, #0xc, lsl #16
+		str	w10, [x9, #0x10]
+		movz	w10, #0xffa6
+		movk	w10, #0xe, lsl #16
+		str	w10, [x9, #0x14]
+		mov	w10, #1
+		str	w10, [x9, #4]
+		dsb	sy
+
+		/* Preserve redundant register readback after the stage marker. */
+		movz	x12, #0
+		movk	x12, #0xbfe8, lsl #16
+		add	x12, x12, #0x40
+		movz	w10, #0x4f47
+		movk	w10, #0x5744, lsl #16
+		ldr	w11, [x9, #4]
+		ldr	w13, [x9, #8]
+		ldr	w14, [x9, #0xc]
+		ldr	w15, [x9, #0x10]
+		ldr	w16, [x9, #0x14]
+		mov	w17, #8
+.Ltb8703n_wdog_direct_\@:
+		stp	w10, w11, [x12], #8
+		stp	w13, w14, [x12], #8
+		stp	w15, w16, [x12], #8
+		subs	w17, w17, #1
+		b.ne	.Ltb8703n_wdog_direct_\@
+		mvn	w10, w10
+		mvn	w11, w11
+		mvn	w13, w13
+		mvn	w14, w14
+		mvn	w15, w15
+		mvn	w16, w16
+		mov	w17, #8
+.Ltb8703n_wdog_inverse_\@:
+		stp	w10, w11, [x12], #8
+		stp	w13, w14, [x12], #8
+		stp	w15, w16, [x12], #8
+		subs	w17, w17, #1
+		b.ne	.Ltb8703n_wdog_inverse_\@
+		dsb	sy
+	.endm
+
 	/*
 	 * The following callee saved general purpose registers are used on the
 	 * primary lowlevel boot path:
@@ -82,8 +155,12 @@
 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
 	 */
 SYM_CODE_START(primary_entry)
+	tb8703n_boot_mark 1
+	tb8703n_arm_watchdog
 	bl	record_mmu_state
+	tb8703n_boot_mark 2
 	bl	preserve_boot_args
+	tb8703n_boot_mark 3
 
 	adrp	x1, early_init_stack
 	mov	sp, x1
@@ -115,9 +192,11 @@ SYM_CODE_START(primary_entry)
 	adr_l	x2, dcache_clean_poc
 	blr	x2
 
-1:	mov	x0, x19
+1:	tb8703n_boot_mark 4
+	mov	x0, x19
 	bl	init_kernel_el			// w0=cpu_boot_mode
 	mov	x20, x0
+	tb8703n_boot_mark 5
 
 	/*
 	 * The following calls CPU setup code, see arch/arm64/mm/proc.S for
@@ -126,6 +205,7 @@ SYM_CODE_START(primary_entry)
 	 * the TCR will have been set.
 	 */
 	bl	__cpu_setup			// initialise processor
+	tb8703n_boot_mark 6
 	b	__primary_switch
 SYM_CODE_END(primary_entry)
 
@@ -215,12 +295,15 @@ SYM_CODE_END(preserve_boot_args)
  *   x0 = __pa(KERNEL_START)
  */
 SYM_FUNC_START_LOCAL(__primary_switched)
+	tb8703n_boot_mark 9
 	adr_l	x4, init_task
 	init_cpu_task x4, x5, x6
+	tb8703n_boot_mark 10
 
 	adr_l	x8, vectors			// load VBAR_EL1 with virtual
 	msr	vbar_el1, x8			// vector table address
 	isb
+	tb8703n_boot_mark 11
 
 	stp	x29, x30, [sp, #-16]!
 	mov	x29, sp
@@ -239,6 +322,7 @@ SYM_FUNC_START_LOCAL(__primary_switched)
 #endif
 	mov	x0, x20
 	bl	finalise_el2			// Prefer VHE if possible
+	tb8703n_boot_mark 12
 	ldp	x29, x30, [sp], #16
 	bl	start_kernel
 	ASM_BUG()
@@ -522,6 +606,7 @@ SYM_FUNC_START_LOCAL(__primary_switch)
 	adrp	x1, reserved_pg_dir
 	adrp	x2, init_idmap_pg_dir
 	bl	__enable_mmu
+	tb8703n_boot_mark 7
 
 	adrp	x1, early_init_stack
 	mov	sp, x1
@@ -529,6 +614,7 @@ SYM_FUNC_START_LOCAL(__primary_switch)
 	mov	x0, x20				// pass the full boot status
 	mov	x1, x21				// pass the FDT
 	bl	__pi_early_map_kernel		// Map and relocate the kernel
+	tb8703n_boot_mark 8
 
 	ldr	x8, =__primary_switched
 	adrp	x0, KERNEL_START		// __pa(KERNEL_START)

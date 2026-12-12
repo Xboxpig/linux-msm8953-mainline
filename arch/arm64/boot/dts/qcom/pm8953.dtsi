@@ -173,7 +173,14 @@
 			vreg_apc: s5 {
 				qcom,saw-leader;
 				regulator-min-microvolt = <400000>;
-				regulator-max-microvolt = <1065000>;
+				/*
+				 * TB8703N-OC2: widened from the fused 1065 mV
+				 * ceiling to allow the bounded CPR OC boost
+				 * (max +50 mV, driver double-clamped).  Boot
+				 * behavior unchanged: nothing requests above
+				 * 1065 mV unless cpufreq boost is enabled.
+				 */
+				regulator-max-microvolt = <1115000>;
 				regulator-always-on;
 				regulator-initial-mode = <1>;
 				regulator-allowed-modes = <1>, <2>, <3>;

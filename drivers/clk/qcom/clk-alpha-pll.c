@@ -961,9 +961,36 @@ static int alpha_pll_huayra_set_rate(struct clk_hw *hw, unsigned long rate,
 	 */
 	if (clk_alpha_pll_is_enabled(hw)) {
 		if (cur_alpha != a) {
-			pr_err("%s: clock needs to be gated\n",
-			       clk_hw_get_name(hw));
-			return -EBUSY;
+			/*
+			 * TB8703N-M239 (run-20260820-cpu-sched-oc): allow live
+			 * fractional (alpha) reprogramming on PLLs flagged for
+			 * dynamic updates.  The MSM8953 APSS Huayra clamps
+			 * L_VAL at 110 internally (2112 MHz from the 19.2 MHz
+			 * XO), but the alpha path is NOT clamped: L=110 +
+			 * alpha=0x7fff measures 2121.6 MHz on PMUv3 counters
+			 * and survived a 31 s 8-core soak with stable
+			 * checksums.  The write order (ALPHA_VAL, then
+			 * ALPHA_EN, then L_VAL, then lock wait) is exactly the
+			 * register sequence validated live on-device via the
+			 * M238 debugfs probe, including transitions under
+			 * full 8-core load in both directions.
+			 */
+			if (!(pll->flags & SUPPORTS_DYNAMIC_UPDATE)) {
+				pr_err("%s: clock needs to be gated\n",
+				       clk_hw_get_name(hw));
+				return -EBUSY;
+			}
+
+			regmap_write(pll->clkr.regmap, PLL_ALPHA_VAL(pll), a);
+			if (a == 0)
+				regmap_update_bits(pll->clkr.regmap,
+						   PLL_USER_CTL(pll),
+						   PLL_ALPHA_EN, 0x0);
+			else
+				regmap_update_bits(pll->clkr.regmap,
+						   PLL_USER_CTL(pll),
+						   PLL_ALPHA_EN | PLL_ALPHA_MODE,
+						   PLL_ALPHA_EN);
 		}
 
 		regmap_write(pll->clkr.regmap, PLL_L_VAL(pll), l);

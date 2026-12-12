@@ -133,6 +133,13 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
 				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
 	}
+
+	if (dwc3_tb8703n_trace_active())
+		dev_err(qcom->dev,
+			 "TB8703N-DWC3: vbus_override=%u hs_phy_ctrl=%#x ss_phy_ctrl=%#x\n",
+			 enable,
+			 readl(qcom->qscratch_base + QSCRATCH_HS_PHY_CTRL),
+			 readl(qcom->qscratch_base + QSCRATCH_SS_PHY_CTRL));
 }
 
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,

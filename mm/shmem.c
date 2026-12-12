@@ -4804,6 +4804,18 @@ static int shmem_error_remove_folio(struct address_space *mapping,
 	return 0;
 }
 
+/* Android libcutils probes this legacy ioctl before selecting memfd. */
+#define ANDROID_ASHMEM_GET_SIZE _IO(0x77, 4)
+
+static long shmem_android_ioctl(struct file *file, unsigned int cmd,
+				unsigned long arg)
+{
+	if (cmd == ANDROID_ASHMEM_GET_SIZE)
+		return i_size_read(file_inode(file));
+
+	return -ENOTTY;
+}
+
 static const struct address_space_operations shmem_aops = {
 	.writepage	= shmem_writepage,
 	.dirty_folio	= noop_dirty_folio,
@@ -4820,6 +4832,8 @@ static const struct address_space_operations shmem_aops = {
 static const struct file_operations shmem_file_operations = {
 	.mmap		= shmem_mmap,
 	.open		= shmem_file_open,
+	.unlocked_ioctl	= shmem_android_ioctl,
+	.compat_ioctl	= shmem_android_ioctl,
 	.get_unmapped_area = shmem_get_unmapped_area,
 #ifdef CONFIG_TMPFS
 	.llseek		= shmem_file_llseek,

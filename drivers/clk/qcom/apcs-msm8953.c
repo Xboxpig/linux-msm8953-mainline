@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/clk-provider.h>
 #include <linux/clk.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/interconnect-clk.h>
 #include <linux/interconnect-provider.h>
 #include <linux/kernel.h>
@@ -9,6 +11,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 
 #include <dt-bindings/clock/qcom,apcs-msm8953.h>
 
@@ -17,6 +21,25 @@
 #include "clk-regmap-mux-div.h"
 
 static bool apcs_is_sdm632;
+
+/*
+ * TB8703N-M238 (run-20260820-cpu-sched-oc): live probe of the CPU0 Huayra APSS
+ * PLL, whose HUAYRA_APSS register map is L_VAL 0x08, ALPHA_VAL 0x10,
+ * USER_CTL 0x18, CONFIG_CTL 0x20, CONFIG_CTL_U 0x24, STATUS 0x28,
+ * TEST_CTL 0x30, TEST_CTL_U 0x34; the MODE register at 0x00 mirrors the lock
+ * bit (BIT 31).  run-20260819-oc-vboost-200 proved with PMUv3 counters that
+ * writing L > 110 (2112 MHz) yields LOCK but the core still runs 2112 — an
+ * internal clamp.  That run only touched L via cpufreq and never reprogrammed
+ * CONFIG_CTL/TEST_CTL, nor tried a pure-alpha (fractional) target.  This
+ * read/write surface closes those lanes in one controlled boot: pair it with
+ * /sys/kernel/debug/tb8703n_cpu/actual_khz to read the TRUE clock after each
+ * poke.  A bad poke can drop the CPU clock; the lk2nd 1800 s WDT recovers.
+ */
+#define TB_PLL_MAX_OFF		0x34
+#define TB_PLL_L_VAL		0x08
+#define TB_PLL_MODE_LOCK	BIT(31)
+
+static struct regmap *tb_pll_regmap;
 
 static struct regmap *apcs_get_regmap(struct device *dev, const char *name,
 				      unsigned int max_reg)
@@ -131,6 +154,10 @@ static int apcs_register_pll(struct device *dev, int id, struct clk_hw **hws)
 		return PTR_ERR(rmap);
 
 	apll->clkr.regmap = rmap;
+
+	/* TB8703N-M238: stash the CPU0 PLL regmap for the clamp probe. */
+	if (id == APCS_CPU0_PLL)
+		tb_pll_regmap = rmap;
 
 	clk_alpha_pll_configure(apll, rmap, pll_config);
 
@@ -397,6 +424,107 @@ static int apcs_msm8953_icc_init(struct device *dev,
 #define apcs_icc_sync_state NULL
 #endif
 
+/* TB8703N-M238: poll the MODE register (0x00) lock bit for ~200 us. */
+static int tb_pll_wait_lock(void)
+{
+	unsigned int mode;
+	int i;
+
+	for (i = 0; i < 200; i++) {
+		if (regmap_read(tb_pll_regmap, 0x00, &mode))
+			return -EIO;
+		if (mode & TB_PLL_MODE_LOCK)
+			return 0;
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+
+static int tb_pll_regs_show(struct seq_file *s, void *unused)
+{
+	unsigned int off, v;
+
+	if (!tb_pll_regmap)
+		return 0;
+	for (off = 0; off <= TB_PLL_MAX_OFF; off += 4) {
+		if (regmap_read(tb_pll_regmap, off, &v))
+			seq_printf(s, "%02x: <err>\n", off);
+		else
+			seq_printf(s, "%02x: %08x\n", off, v);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tb_pll_regs);
+
+/* Safe dynamic-L update: write L_VAL, barrier, wait for lock. */
+static int tb_pll_l_get(void *data, u64 *val)
+{
+	unsigned int v = 0;
+
+	if (!tb_pll_regmap)
+		return -ENODEV;
+	regmap_read(tb_pll_regmap, TB_PLL_L_VAL, &v);
+	*val = v;
+	return 0;
+}
+
+static int tb_pll_l_set(void *data, u64 val)
+{
+	if (!tb_pll_regmap)
+		return -ENODEV;
+	if (val < 30 || val > 200)
+		return -ERANGE;
+	regmap_write(tb_pll_regmap, TB_PLL_L_VAL, (u32)val);
+	mb();
+	return tb_pll_wait_lock();
+}
+DEFINE_DEBUGFS_ATTRIBUTE(tb_pll_l_fops, tb_pll_l_get, tb_pll_l_set, "%llu\n");
+
+/* Raw poke: "<off> <val>" (hex 0x.. or dec), off in [0, 0x34], 4-aligned. */
+static ssize_t tb_pll_poke_write(struct file *f, const char __user *ubuf,
+				 size_t len, loff_t *ppos)
+{
+	unsigned int off, val;
+	char buf[64];
+
+	if (!tb_pll_regmap)
+		return -ENODEV;
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	if (sscanf(buf, "%i %i", &off, &val) != 2)
+		return -EINVAL;
+	if (off > TB_PLL_MAX_OFF || (off & 3))
+		return -EINVAL;
+	regmap_write(tb_pll_regmap, off, val);
+	mb();
+	return len;
+}
+
+static const struct file_operations tb_pll_poke_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = tb_pll_poke_write,
+	.llseek = default_llseek,
+};
+
+static void tb_pll_debugfs_init(void)
+{
+	struct dentry *d;
+
+	if (!tb_pll_regmap)
+		return;
+	d = debugfs_create_dir("tb8703n_pll", NULL);
+	if (IS_ERR(d))
+		return;
+	debugfs_create_file("regs", 0444, d, NULL, &tb_pll_regs_fops);
+	debugfs_create_file("l", 0644, d, NULL, &tb_pll_l_fops);
+	debugfs_create_file("poke", 0200, d, NULL, &tb_pll_poke_fops);
+	pr_info("TB8703N-M238: PLL clamp probe at /sys/kernel/debug/tb8703n_pll (regs/l/poke)\n");
+}
+
 static int apcs_msm8953_probe(struct platform_device *pdev)
 {
 	const int clks[] = { APCS_CPU0_CLK, APCS_CPU4_CLK, APCS_CCI_CLK };
@@ -425,6 +553,8 @@ static int apcs_msm8953_probe(struct platform_device *pdev)
 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
 	if (ret)
 		return ret;
+
+	tb_pll_debugfs_init();
 
 	return apcs_msm8953_icc_init(dev, data->hws[APCS_CCI_CLK]);
 }

@@ -98,6 +98,8 @@ struct msm_drm_private {
 
 	struct msm_kms *kms;
 	int (*kms_init)(struct drm_device *dev);
+	/* True only after the display KMS has safely taken over the hardware. */
+	bool kms_initialized;
 
 	/* subordinate devices, if present: */
 	struct platform_device *gpu_pdev;

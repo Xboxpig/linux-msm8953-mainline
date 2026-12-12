@@ -255,17 +255,39 @@ static void adreno_device_register_headless(void)
 	platform_device_register_full(&dummy_info);
 }
 
+static bool adreno_tb8703n_needs_headless_master(void)
+{
+	struct device_node *mdss;
+	bool headless;
+
+	if (!of_machine_is_compatible("lenovo,tb8703n"))
+		return false;
+
+	mdss = of_find_compatible_node(NULL, NULL, "qcom,mdss");
+	if (!mdss)
+		return false;
+
+	headless = !of_device_is_available(mdss);
+	of_node_put(mdss);
+
+	return headless;
+}
+
 static int adreno_probe(struct platform_device *pdev)
 {
-
+	bool headless = adreno_tb8703n_needs_headless_master();
 	int ret;
 
 	ret = component_add(&pdev->dev, &a3xx_ops);
 	if (ret)
 		return ret;
 
-	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon"))
+	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon") || headless) {
+		if (headless)
+			dev_info(&pdev->dev,
+				 "TB8703N: registering render-only MSM DRM master\n");
 		adreno_device_register_headless();
+	}
 
 	return 0;
 }

@@ -26,6 +26,9 @@
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/otg.h>
+
+extern bool dwc3_tb8703n_trace;
+bool dwc3_tb8703n_trace_active(void);
 #include <linux/usb/role.h>
 #include <linux/ulpi/interface.h>
 

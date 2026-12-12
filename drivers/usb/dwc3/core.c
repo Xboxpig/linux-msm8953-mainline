@@ -29,6 +29,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/bitfield.h>
+#include <linux/init.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -43,6 +44,20 @@
 #include "../host/xhci-ext-caps.h"
 
 #define DWC3_DEFAULT_AUTOSUSPEND_DELAY	5000 /* ms */
+
+bool dwc3_tb8703n_trace;
+
+bool dwc3_tb8703n_trace_active(void)
+{
+	return dwc3_tb8703n_trace ||
+	       strstr(saved_command_line, "lk2nd.dwc3_trace=1");
+}
+
+static int __init dwc3_tb8703n_trace_setup(char *value)
+{
+	return kstrtobool(value, &dwc3_tb8703n_trace) ? 0 : 1;
+}
+__setup("lk2nd.dwc3_trace=", dwc3_tb8703n_trace_setup);
 
 /**
  * dwc3_get_dr_mode - Validates and sets dr_mode

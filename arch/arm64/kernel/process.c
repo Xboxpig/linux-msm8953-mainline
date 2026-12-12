@@ -41,6 +41,7 @@
 #include <linux/thread_info.h>
 #include <linux/prctl.h>
 #include <linux/stacktrace.h>
+#include <linux/atomic.h>
 
 #include <asm/alternative.h>
 #include <asm/arch_timer.h>
@@ -289,6 +290,8 @@ void flush_thread(void)
 	flush_poe();
 }
 
+static atomic_t tb8703n_compat_clone_count = ATOMIC_INIT(0);
+
 void arch_release_task_struct(struct task_struct *tsk)
 {
 	fpsimd_release_task(tsk);
@@ -355,6 +358,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	unsigned long stack_start = args->stack;
 	unsigned long tls = args->tls;
 	struct pt_regs *childregs = task_pt_regs(p);
+	int compat_clone_sample = 0;
+
+	if (is_compat_thread(task_thread_info(p)))
+		compat_clone_sample = atomic_inc_return(&tb8703n_compat_clone_count);
 
 	memset(&p->thread.cpu_context, 0, sizeof(struct cpu_context));
 
@@ -372,6 +379,12 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	if (likely(!args->fn)) {
 		*childregs = *current_pt_regs();
 		childregs->regs[0] = 0;
+		if (compat_clone_sample > 0 && compat_clone_sample <= 128)
+			pr_info("TB8703N-COMPAT-CLONE: n=%d parent=%d child=%d flags=%lx newsp=%lx before_sp=%08lx before_compat_sp=%08lx tif32=%d\\n",
+				compat_clone_sample, current->pid, p->pid, clone_flags,
+				stack_start, childregs->sp,
+				childregs->compat_sp,
+				is_compat_thread(task_thread_info(p)));
 
 		/*
 		 * Read the current TLS pointer from tpidr_el0 as it may be
@@ -390,6 +403,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 			else
 				childregs->sp = stack_start;
 		}
+		if (compat_clone_sample > 0 && compat_clone_sample <= 128)
+			pr_info("TB8703N-COMPAT-CLONE-RESULT: n=%d child=%d after_sp=%08lx after_compat_sp=%08x\\n",
+				compat_clone_sample, p->pid, childregs->sp,
+				childregs->compat_sp);
 
 		/*
 		 * If a TLS pointer was passed to clone, use it for the new

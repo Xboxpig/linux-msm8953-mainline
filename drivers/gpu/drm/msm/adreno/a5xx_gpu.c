@@ -18,6 +18,14 @@ static void a5xx_dump(struct msm_gpu *gpu);
 
 #define GPU_PAS_ID 13
 
+/* M73 diagnostic marker for the TB8703N A506 IOVA-zero investigation. */
+static const char *a5xx_tb8703n_phase = "not-initialized";
+
+static bool a5xx_tb8703n_trace(void)
+{
+	return of_machine_is_compatible("lenovo,tb8703n");
+}
+
 static void update_shadow_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
@@ -226,19 +234,28 @@ static void a5xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 	OUT_RING(ring, upper_32_bits(rbmemptr(ring, fence)));
 	OUT_RING(ring, submit->seqno);
 
-	/* Yield the floor on command completion */
-	OUT_PKT7(ring, CP_CONTEXT_SWITCH_YIELD, 4);
 	/*
-	 * If dword[2:1] are non zero, they specify an address for the CP to
-	 * write the value of dword[3] to on preemption complete. Write 0 to
-	 * skip the write
+	 * Yield the floor on command completion.  In single-ring mode no
+	 * preemption records exist and CP_CONTEXT_SWITCH_SAVE_ADDR is zero, so
+	 * a preemption-capable microcode (a530 firmware on A506) services the
+	 * yield request by saving CP state to IOVA 0, raising an SMMU write
+	 * fault after every submit.  There is nothing to yield to with one
+	 * ring, so skip the request entirely.
 	 */
-	OUT_RING(ring, 0x00);
-	OUT_RING(ring, 0x00);
-	/* Data value - not used if the address above is 0 */
-	OUT_RING(ring, 0x01);
-	/* Set bit 0 to trigger an interrupt on preempt complete */
-	OUT_RING(ring, 0x01);
+	if (gpu->nr_rings > 1) {
+		OUT_PKT7(ring, CP_CONTEXT_SWITCH_YIELD, 4);
+		/*
+		 * If dword[2:1] are non zero, they specify an address for the
+		 * CP to write the value of dword[3] to on preemption complete.
+		 * Write 0 to skip the write
+		 */
+		OUT_RING(ring, 0x00);
+		OUT_RING(ring, 0x00);
+		/* Data value - not used if the address above is 0 */
+		OUT_RING(ring, 0x01);
+		/* Set bit 0 to trigger an interrupt on preempt complete */
+		OUT_RING(ring, 0x01);
+	}
 
 	/* A WHERE_AM_I packet is not needed after a YIELD */
 	a5xx_flush(gpu, ring, false);
@@ -697,6 +714,12 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 	u32 hbb;
 	int ret;
 
+	if (a5xx_tb8703n_trace())
+		dev_info(gpu->dev->dev,
+			 "TB8703N A5XX init: pm4=%#llx pfp=%#llx ring=%#llx memptrs=%#llx\n",
+			 a5xx_gpu->pm4_iova, a5xx_gpu->pfp_iova, gpu->rb[0]->iova,
+			 rbmemptr(gpu->rb[0], fence));
+
 	gpu_write(gpu, REG_A5XX_VBIF_ROUND_ROBIN_QOS_ARB, 0x00000003);
 
 	if (adreno_is_a509(adreno_gpu) || adreno_is_a512(adreno_gpu) ||
@@ -953,6 +976,7 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 
 	/* Clear ME_HALT to start the micro engine */
 	gpu_write(gpu, REG_A5XX_CP_PFP_ME_CNTL, 0);
+	a5xx_tb8703n_phase = "me-init";
 	ret = a5xx_me_init(gpu);
 	if (ret)
 		return ret;
@@ -969,6 +993,7 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 		OUT_PKT7(gpu->rb[0], CP_EVENT_WRITE, 1);
 		OUT_RING(gpu->rb[0], CP_EVENT_WRITE_0_EVENT(STAT_EVENT));
 
+		a5xx_tb8703n_phase = "a530-stat-event";
 		a5xx_flush(gpu, gpu->rb[0], true);
 		if (!a5xx_idle(gpu, gpu->rb[0]))
 			return -EINVAL;
@@ -987,6 +1012,7 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 		OUT_PKT7(gpu->rb[0], CP_SET_SECURE_MODE, 1);
 		OUT_RING(gpu->rb[0], 0x00000000);
 
+		a5xx_tb8703n_phase = "zap-secure-mode";
 		a5xx_flush(gpu, gpu->rb[0], true);
 		if (!a5xx_idle(gpu, gpu->rb[0]))
 			return -EINVAL;
@@ -1005,7 +1031,9 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 	}
 
 	/* Last step - yield the ringbuffer */
+	a5xx_tb8703n_phase = "preempt-start";
 	a5xx_preempt_start(gpu);
+	a5xx_tb8703n_phase = "ready";
 
 	return 0;
 }
@@ -1106,6 +1134,7 @@ bool a5xx_idle(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 static int a5xx_fault_handler(void *arg, unsigned long iova, int flags, void *data)
 {
 	struct msm_gpu *gpu = arg;
+	struct a5xx_gpu *a5xx_gpu = to_a5xx_gpu(to_adreno_gpu(gpu));
 	struct adreno_smmu_fault_info *info = data;
 	char block[12] = "unknown";
 	u32 scratch[] = {
@@ -1117,6 +1146,13 @@ static int a5xx_fault_handler(void *arg, unsigned long iova, int flags, void *da
 
 	if (info)
 		snprintf(block, sizeof(block), "%x", info->fsynr1);
+
+	if (a5xx_tb8703n_trace())
+		dev_err(gpu->dev->dev,
+			"TB8703N A5XX fault phase=%s iova=%#lx ring=%#llx rptr=%u wptr=%u\n",
+			a5xx_tb8703n_phase, iova, gpu->rb[0]->iova,
+			gpu_read(gpu, REG_A5XX_CP_RB_RPTR),
+			gpu_read(gpu, REG_A5XX_CP_RB_WPTR));
 
 	return adreno_fault_handler(gpu, iova, flags, info, block, scratch);
 }
@@ -1780,7 +1816,15 @@ struct msm_gpu *a5xx_gpu_init(struct drm_device *dev)
 
 	nr_rings = 4;
 
-	if (config->info->revn == 510)
+	/*
+	 * MSM8953 A506 firmware advertises the WHERE_AM_I opcode in some
+	 * revisions, but its preemption records are not usable with the
+	 * legacy qcom-iommu-v2 context bank.  Starting the preemption engine
+	 * before a user submit makes CP dereference IOVA 0.  Keep acceleration
+	 * enabled with the primary ring until per-context preemption support is
+	 * available.
+	 */
+	if (config->info->revn == 506 || config->info->revn == 510)
 		nr_rings = 1;
 
 	ret = adreno_gpu_init(dev, pdev, adreno_gpu, &funcs, nr_rings);

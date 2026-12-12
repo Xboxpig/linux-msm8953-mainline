@@ -31,6 +31,7 @@
 #include <linux/psci.h>
 #include <linux/sched/task.h>
 #include <linux/scs.h>
+#include <linux/tb8703n-boot-marker.h>
 #include <linux/mm.h>
 
 #include <asm/acpi.h>
@@ -53,6 +54,7 @@
 #include <asm/efi.h>
 #include <asm/xen/hypervisor.h>
 #include <asm/mmu_context.h>
+#include <asm/memory.h>
 
 static int num_standard_resources;
 static struct resource *standard_resources;
@@ -85,6 +87,33 @@ static struct resource mem_res[] = {
  * The recorded values of x0 .. x3 upon kernel entry.
  */
 u64 __cacheline_aligned boot_args[4];
+
+#define TB8703N_BOOT_MARKER_BASE	0xbfe80000UL
+
+static void tb8703n_boot_mark(volatile u32 *marker, u32 stage)
+{
+	u32 direct = 0x4d310000 | stage;
+	u32 inverse = ~direct;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		marker[i] = direct;
+	for (i = 0; i < 8; i++)
+		marker[8 + i] = inverse;
+
+	asm volatile("dmb sy" ::: "memory");
+}
+
+void __no_sanitize_address tb8703n_boot_mark_identity(u32 stage)
+{
+	tb8703n_boot_mark((volatile u32 *)TB8703N_BOOT_MARKER_BASE, stage);
+}
+
+void __no_sanitize_address tb8703n_boot_mark_linear(u32 stage)
+{
+	tb8703n_boot_mark((volatile u32 *)__phys_to_virt(TB8703N_BOOT_MARKER_BASE),
+			       stage);
+}
 
 void __init smp_setup_processor_id(void)
 {
@@ -277,6 +306,7 @@ u64 cpu_logical_map(unsigned int cpu)
 
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
+	tb8703n_boot_mark_identity(14);
 	setup_initial_init_mm(_stext, _etext, _edata, _end);
 
 	*cmdline_p = boot_command_line;
@@ -314,6 +344,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	 * TTBR0 is only used for the identity mapping at this stage. Make it
 	 * point to zero page to avoid speculatively fetching new entries.
 	 */
+	tb8703n_boot_mark_identity(15);
 	cpu_uninstall_idmap();
 
 	xen_early_init();
@@ -329,6 +360,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	arm64_memblock_init();
 
 	paging_init();
+	tb8703n_boot_mark_linear(16);
 
 	acpi_table_upgrade();
 
@@ -370,6 +402,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 			"This indicates a broken bootloader or old kernel\n",
 			boot_args[1], boot_args[2], boot_args[3]);
 	}
+	tb8703n_boot_mark_linear(17);
 }
 
 static inline bool cpu_can_disable(unsigned int cpu)

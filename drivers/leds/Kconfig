@@ -970,6 +970,14 @@ config LEDS_ACER_A500
 
 source "drivers/leds/blink/Kconfig"
 
+config LEDS_TB8703N_TORCH
+	tristate "TB8703N PMI8950 qpnp-flash-led v1 minimal torch"
+	depends on LEDS_CLASS && SPMI
+	help
+	  TB8703N-M229: torch-only driver for the PMI8950 qpnp-flash-led v1
+	  block (SPMI 0xd300) on the Lenovo TB-8703N.  Mainline
+	  leds-qcom-flash cannot drive this v1 register layout.
+
 comment "Flash and Torch LED drivers"
 source "drivers/leds/flash/Kconfig"
 

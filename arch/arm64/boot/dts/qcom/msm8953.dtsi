@@ -397,24 +397,63 @@
 			required-opps = <&cpr_opp_19584>;
 			clock-latency-ns = <1000000>;
 		};
+		/*
+		 * TB8703N-OC3 (run-20260819-oc-tune): the top CPU rows ask
+		 * the RPM for only 7104000 kBps EBI peak (888 MHz DDR-clk
+		 * equivalent) while the LPDDR3 ceiling this board's RPM
+		 * serves is 7449600 kBps (931.2 MHz) - the GPU OPPs already
+		 * vote that much.  Raise the 2016/2112/2208 rows to the
+		 * ceiling so CPU-bound memory work gets the last DDR step
+		 * without needing a concurrent GPU vote.  This is a bus
+		 * *vote*, not an out-of-table clock: RPM clamps to its own
+		 * table, so there is no over-spec DDR risk.
+		 */
 		opp-2016000 {
 			opp-hz = /bits/ 64 <2016000000>;
-			opp-peak-kBps = <7104000>, <787200>;
+			opp-peak-kBps = <7449600>, <787200>;
 			opp-supported-hw = <0x85>;
 			required-opps = <&cpr_opp_20160>;
 			clock-latency-ns = <1000000>;
 		};
+		/*
+		 * TB8703N-OC2 (run-20260819-oc-tune): open the 2112/2208 MHz
+		 * rows to speed bin 2 (this die; Qualcomm fuses them for bins
+		 * 0/7 only) as cpufreq BOOST frequencies.  turbo-mode keeps
+		 * them OUT of the governor range at boot (cpufreq boost is
+		 * disabled by default); they engage only via an explicit
+		 * "echo 1 > /sys/devices/system/cpu/cpufreq/boost" in a
+		 * controlled session.  Voltage comes from the TB8703N-OC2
+		 * CPR4PD extension (+26 uV/pstate above the fused 2016 MHz
+		 * corner, hard-capped at 1115 mV = fused ceiling + 50 mV).
+		 */
 		opp-2112000 {
 			opp-hz = /bits/ 64 <2112000000>;
-			opp-peak-kBps = <7104000>, <787200>;
-			opp-supported-hw = <0x80>;
+			opp-peak-kBps = <7449600>, <787200>;
+			opp-supported-hw = <0x84>;
+			turbo-mode;
 			required-opps = <&cpr_opp_21120>;
 			clock-latency-ns = <1000000>;
 		};
-		opp-2208000 {
-			opp-hz = /bits/ 64 <2208000000>;
-			opp-peak-kBps = <7104000>, <787200>;
-			opp-supported-hw = <0x80>;
+		/*
+		 * TB8703N-M239 (run-20260820-cpu-sched-oc): the 2208 MHz row
+		 * was a lie on this silicon - the APSS Huayra PLL clamps
+		 * L_VAL at 110 internally, so requesting 2208 (L=115) locks
+		 * but PMUv3 counters measure 2112.0 MHz.  The fractional
+		 * (alpha) path is NOT clamped: L=110 + alpha=0x7fff measures
+		 * 2121.6 MHz, validated with a 31 s 8-core soak (stable
+		 * checksums, tsens < 85 C until the final sample).  This row
+		 * is the exact Hz value whose huayra round_rate() encodes to
+		 * L=110/alpha=0x7fff: 2112000000 + (19200000*32767 >> 16) =
+		 * 2121599414.  Do NOT round it up to 2121600000: that
+		 * encodes to L=111/alpha=0x8000 (two's-complement -0.5) and
+		 * the L clamp turns it into 2102.4 MHz.  Keeps the 22080 CPR
+		 * corner (1005 mV) for +25 mV margin over the 2112 row.
+		 */
+		opp-2121599 {
+			opp-hz = /bits/ 64 <2121599414>;
+			opp-peak-kBps = <7449600>, <787200>;
+			opp-supported-hw = <0x84>;
+			turbo-mode;
 			required-opps = <&cpr_opp_22080>;
 			clock-latency-ns = <1000000>;
 		};
@@ -1991,8 +2030,8 @@
 					required-opps = <&rpmpd_opp_min_svs>;
 				};
 
-				opp-133300000 {
-					opp-hz = /bits/ 64 <133300000>;
+				opp-133330000 {
+					opp-hz = /bits/ 64 <133330000>;
 					opp-supported-hw = <0xff>;
 					opp-avg-kBps = <0>, <50000>;
 					opp-peak-kBps = <1689600>, <500000>;
@@ -2384,6 +2423,19 @@
 
 				opp-192000000 {
 					opp-hz = /bits/ 64 <192000000>;
+					opp-peak-kBps = <800000>, <600000>;
+					opp-avg-kBps = <261438>, <130718>;
+					required-opps = <&rpmpd_opp_nom>;
+				};
+
+				/*
+				 * TB8703N-OC4 (run-20260819-oc-tune): exact
+				 * HS200 spec ceiling (200 MHz = GPLL0/4); the
+				 * stock 192 MHz row is just the convenient
+				 * GPLL4/6 divider.  Same NOM corner as 192.
+				 */
+				opp-200000000 {
+					opp-hz = /bits/ 64 <200000000>;
 					opp-peak-kBps = <800000>, <600000>;
 					opp-avg-kBps = <261438>, <130718>;
 					required-opps = <&rpmpd_opp_nom>;

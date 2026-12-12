@@ -1,0 +1,14 @@
+<!--
+    TB8703N SPEC-CAMERA-02 C3 (M241): declare the 64-bit HIDL camera provider
+    in the device VINTF manifest.  Installed as a fragment into the tmpfs
+    /vendor/etc/vintf/manifest/ by the wrapper init before hwservicemanager
+    starts, so registration (provider) and lookup (cameraserver) both pass
+    the libhidl VINTF enforcement without any testing override.
+-->
+<manifest version="9.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.camera.provider</name>
+        <transport>hwbinder</transport>
+        <fqname>@2.4::ICameraProvider/legacy/0</fqname>
+    </hal>
+</manifest>

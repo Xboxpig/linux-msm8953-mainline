@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
@@ -18,6 +19,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 
 #include <video/mipi_display.h>
 
@@ -312,6 +314,35 @@ static int dsi_clk_init(struct msm_dsi_host *msm_host)
 
 	if (cfg_hnd->ops->clk_init_ver)
 		ret = cfg_hnd->ops->clk_init_ver(msm_host);
+
+	/*
+	 * TB8703N-M176: under the TB8703N-M49 simplefb deferral no KMS client
+	 * ever powers this host, so clk_disable_unused() at late_initcall
+	 * (t~1.5s) hardware-gates the bootloader-enabled DSI link clocks
+	 * (gcc_mdss_byte0/pclk0/esc0) and physically kills the lk2nd video
+	 * stream: lit backlight over black glass while the composer keeps
+	 * memcpy'ing frames into a simplefb no hardware scans. (Proved live
+	 * 2026-08-15 on TB8703N: clk_summary byte0/pclk0/esc0 hw state N,
+	 * enable_count 0, fb0 still carrying launcher content. The last
+	 * photon-verified handoff images, M54/M100, carried clk_ignore_unused
+	 * on the cmdline; that token fell off the 512-byte window at M101r2.)
+	 * Claim the link clocks here so every late-initcall reaper leaves the
+	 * live scanout alone. Failure to claim is logged but non-fatal: it
+	 * leaves us no worse than the unclaimed state.
+	 */
+	if (!ret && strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+	    !strstr(saved_command_line, "lk2nd.m102=1")) {
+		/*
+		 * TB8703N-D3C (SPEC-DISPLAY-03 d3-c): the imperative M176
+		 * link-clock claim is retired.  Since d3-a the declarative
+		 * /chosen framebuffer node makes simplefb hold
+		 * byte0/pclk0/esc0 itself (probe at ~1.06 s, before this
+		 * host probes at ~1.7 s), and M201D's CLK_IGNORE_UNUSED
+		 * still covers the late_initcall sweep at this ladder
+		 * level.  M51 runtime-suspend preservation is unchanged.
+		 */
+		pr_info("TB8703N-D3C: M176 DSI link clk claim disabled (declarative keepalive)\n");
+	}
 exit:
 	return ret;
 }
@@ -325,6 +356,11 @@ int msm_dsi_runtime_suspend(struct device *dev)
 
 	if (!msm_host->cfg_hnd)
 		return 0;
+	if (strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+	    !strstr(saved_command_line, "lk2nd.m102=1")) {
+		dev_info(dev, "TB8703N-M51: preserving lk2nd DSI scanout\n");
+		return 0;
+	}
 
 	dsi_mgr_power_off(msm_dsi);
 	clk_bulk_disable_unprepare(msm_host->num_bus_clks, msm_host->bus_clks);
@@ -1651,14 +1687,158 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
+/*
+ * TB8703N-M228 (run-20260819-a16-ui-hw, DISPLAY-02 scoped experiment):
+ * command TX on the live lk2nd-programmed link under the M49 simplefb
+ * deferral.  In that state there has never been a modeset, so the normal
+ * path (msm_dsi_manager_cmd_xfer -> dsi_mgr_power_on -> phy_enable +
+ * msm_dsi_host_power_on) would re-program a PHY/controller that is
+ * actively scanning out — the exact blue-screen surface the display
+ * gates forbid.  But the hardware is already fully up: lk2nd left video
+ * mode streaming, the PHY on, and the link clocks running (held by the
+ * D3A declarative simplefb keepalive).  A DCS write only needs the
+ * command-DMA block, which the DSI 6G core can run in BLLP while the
+ * video engine streams — exactly how the stock 4.9 kernel delivers
+ * bl_ctrl_dcs brightness on this panel.  So: pack the packet into a
+ * private coherent bounce buffer, enable the (IRQF_NO_AUTOEN) host IRQ
+ * around the DMA, set CMD_MODE_EN, and commit the DMA directly.
+ * Every failure path returns an error and leaves the scanout untouched;
+ * the panel driver then falls back to the M177 GPIO46 binary gate.
+ *
+ * Iteration 2 (m228b): the first boot proved the path engages cleanly
+ * but bailed with -ENODEV — the normal GEM tx buffer never exists here
+ * because msm_dsi_host_modeset_init() only runs when the DSI binds into
+ * a KMS pipeline, and under the M49 deferral the msm DRM device is
+ * GPU/render-only.  So this path owns a 4K dma_alloc_coherent() bounce
+ * buffer instead and mirrors dsi_cmd_dma_add()'s memory layout by hand.
+ * A raw bus==physical address is correct on this device: the display
+ * SMMU context is IDENTITY under the handoff (TB8703N-M185), which is
+ * also exactly how lk2nd's own scanout+command engine addresses memory.
+ */
+static bool tb8703n_dsi_handoff_active(void)
+{
+	static int cached = -1;
+
+	if (cached == -1)
+		cached = strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+			 !strstr(saved_command_line, "lk2nd.m102=1") &&
+			 of_machine_is_compatible("lenovo,tb8703n");
+	return cached;
+}
+
+static ssize_t dsi_host_handoff_transfer(struct msm_dsi_host *msm_host,
+					 const struct mipi_dsi_msg *msg)
+{
+	static void *handoff_buf;
+	static dma_addr_t handoff_dma;
+	struct mipi_dsi_packet packet;
+	u8 *data;
+	int len, ret;
+
+	/* Only LP TX is proven-safe interleaved into BLLP on the live link */
+	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
+		return -EOPNOTSUPP;
+	/* RX would need the full trigger/status dance; not needed for 0x51 */
+	if (msg->rx_buf && msg->rx_len)
+		return -EOPNOTSUPP;
+
+	ret = mipi_dsi_create_packet(&packet, msg);
+	if (ret)
+		return ret;
+	len = ALIGN(packet.size, 4);
+	/* one pixel line of the fixed 1200-wide RGB888 panel = BLLP budget */
+	if (len > 1200 * 3)
+		return -EINVAL;
+
+	mutex_lock(&msm_host->cmd_mutex);
+
+	if (!handoff_buf) {
+		handoff_buf = dma_alloc_coherent(&msm_host->pdev->dev, SZ_4K,
+						 &handoff_dma, GFP_KERNEL);
+		if (!handoff_buf) {
+			mutex_unlock(&msm_host->cmd_mutex);
+			return -ENOMEM;
+		}
+		/* REG_DSI_DMA_BASE is a 32-bit register */
+		if (upper_32_bits(handoff_dma)) {
+			dma_free_coherent(&msm_host->pdev->dev, SZ_4K,
+					  handoff_buf, handoff_dma);
+			handoff_buf = NULL;
+			mutex_unlock(&msm_host->cmd_mutex);
+			return -ERANGE;
+		}
+		pr_info("TB8703N-M228: handoff tx buf ready @%pad\n",
+			&handoff_dma);
+	}
+
+	/* MSM command-DMA memory layout, mirroring dsi_cmd_dma_add() */
+	data = handoff_buf;
+	data[0] = packet.header[1];
+	data[1] = packet.header[2];
+	data[2] = packet.header[0];
+	data[3] = BIT(7); /* Last packet */
+	if (mipi_dsi_packet_format_is_long(msg->type))
+		data[3] |= BIT(6);
+	if (packet.payload && packet.payload_length)
+		memcpy(data + 4, packet.payload, packet.payload_length);
+	if (packet.size < len)
+		memset(data + packet.size, 0xff, len - packet.size);
+
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret) {
+		mutex_unlock(&msm_host->cmd_mutex);
+		return ret;
+	}
+
+	msm_dsi_host_enable_irq(&msm_host->base);
+
+	msm_host->dma_cmd_ctrl_restore = dsi_read(msm_host, REG_DSI_CTRL);
+	dsi_write(msm_host, REG_DSI_CTRL,
+		  msm_host->dma_cmd_ctrl_restore |
+		  DSI_CTRL_CMD_MODE_EN |
+		  DSI_CTRL_ENABLE);
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
+
+	reinit_completion(&msm_host->dma_comp);
+
+	msm_dsi_host_cmd_xfer_commit(&msm_host->base,
+				     lower_32_bits(handoff_dma), len);
+
+	if (wait_for_completion_timeout(&msm_host->dma_comp,
+					msecs_to_jiffies(200)))
+		ret = len;
+	else
+		ret = -ETIMEDOUT;
+
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
+	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
+
+	msm_dsi_host_disable_irq(&msm_host->base);
+
+	pm_runtime_put_autosuspend(&msm_host->pdev->dev);
+	mutex_unlock(&msm_host->cmd_mutex);
+
+	pr_info("TB8703N-M228: handoff DCS tx type=0x%02x len=%zu ret=%d\n",
+		msg->type, msg->tx_len, ret);
+
+	return ret;
+}
+
 static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	int ret;
 
+	if (!msg)
+		return -EINVAL;
+
+	/* TB8703N-M228: live-link TX path under the simplefb handoff */
+	if (tb8703n_dsi_handoff_active())
+		return dsi_host_handoff_transfer(msm_host, msg);
+
 	/* Clock calculation relies on mode_set */
-	if (!msg || !msm_host->mode)
+	if (!msm_host->mode)
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);

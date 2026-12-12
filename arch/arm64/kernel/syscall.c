@@ -5,8 +5,11 @@
 #include <linux/errno.h>
 #include <linux/nospec.h>
 #include <linux/ptrace.h>
+#include <linux/mm.h>
+#include <linux/timekeeping.h>
 #include <linux/randomize_kstack.h>
 #include <linux/syscalls.h>
+#include <linux/tb8703n-boot-marker.h>
 
 #include <asm/debug-monitors.h>
 #include <asm/exception.h>
@@ -154,6 +157,27 @@ void do_el0_svc(struct pt_regs *regs)
 #ifdef CONFIG_COMPAT
 void do_el0_svc_compat(struct pt_regs *regs)
 {
+	struct mm_struct *mm = current->mm;
+	unsigned long sp = regs->compat_sp;
+	unsigned long vma_start = 0, vma_end = 0;
+	struct vm_area_struct *vma;
+
+	if (mm && mmap_read_trylock(mm)) {
+		vma = find_vma(mm, sp);
+		if (vma && sp >= vma->vm_start) {
+			vma_start = vma->vm_start;
+			vma_end = vma->vm_end;
+		}
+		mmap_read_unlock(mm);
+	}
+	if (vma_start && sp - vma_start < SZ_4K) {
+		current->thread.tb8703n_compat_svc_ts_ns = ktime_get_mono_fast_ns();
+		current->thread.tb8703n_compat_svc_pc = regs->pc;
+		current->thread.tb8703n_compat_svc_sp = sp;
+		current->thread.tb8703n_compat_svc_delta = sp - vma_start;
+		current->thread.tb8703n_compat_svc_nr = regs->regs[7];
+		current->thread.tb8703n_compat_svc_pid = current->pid;
+	}
 	el0_svc_common(regs, regs->regs[7], __NR_compat32_syscalls,
 		       compat_sys_call_table);
 }

@@ -368,6 +368,9 @@ static void pll_14nm_software_reset(struct dsi_pll_14nm *pll_14nm)
 {
 	void __iomem *cmn_base = pll_14nm->phy->base;
 
+	/* TB8703N-M180 */
+	pr_info("TB8703N-M180: pll_14nm_software_reset\n");
+
 	/* de assert pll start and apply pll sw reset */
 
 	/* stop pll */
@@ -462,6 +465,11 @@ static int dsi_pll_14nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 	struct dsi_pll_14nm *pll_14nm = to_pll_14nm(hw);
 	struct dsi_pll_config conf;
 
+	/* TB8703N-M180: identify who reprograms the live lk2nd PLL */
+	pr_info("TB8703N-M180: vco_set_rate rate=%lu (DEC was %02x)\n",
+		rate, readl(pll_14nm->phy->pll_base + REG_DSI_14nm_PHY_PLL_DEC_START));
+	dump_stack();
+
 	DBG("DSI PLL%d rate=%lu, parent's=%lu", pll_14nm->phy->id, rate,
 	    parent_rate);
 
@@ -542,6 +550,12 @@ static int dsi_pll_14nm_vco_prepare(struct clk_hw *hw)
 	if (unlikely(pll_14nm->phy->pll_on))
 		return 0;
 
+	/* TB8703N-M180: trace prepare-time PLL state and branch taken */
+	pr_info("TB8703N-M180: vco_prepare recalc=%lu DEC=%02x\n",
+		dsi_pll_14nm_vco_recalc_rate(hw, VCO_REF_CLK_RATE),
+		readl(base + REG_DSI_14nm_PHY_PLL_DEC_START));
+	dump_stack();
+
 	if (dsi_pll_14nm_vco_recalc_rate(hw, VCO_REF_CLK_RATE) == 0)
 		dsi_pll_14nm_vco_set_rate(hw, pll_14nm->phy->cfg->min_pll_rate, VCO_REF_CLK_RATE);
 
@@ -566,6 +580,10 @@ static void dsi_pll_14nm_vco_unprepare(struct clk_hw *hw)
 {
 	struct dsi_pll_14nm *pll_14nm = to_pll_14nm(hw);
 	void __iomem *cmn_base = pll_14nm->phy->base;
+
+	/* TB8703N-M180 */
+	pr_info("TB8703N-M180: vco_unprepare pll_on=%d\n", pll_14nm->phy->pll_on);
+	dump_stack();
 
 	DBG("");
 
@@ -950,6 +968,10 @@ static int dsi_14nm_phy_enable(struct msm_dsi_phy *phy,
 	u32 data;
 	int i;
 	int ret;
+
+	/* TB8703N-M180 */
+	pr_info("TB8703N-M180: dsi_14nm_phy_enable\n");
+	dump_stack();
 	void __iomem *base = phy->base;
 	void __iomem *lane_base = phy->lane_base;
 	u32 glbl_test_ctrl;
@@ -1017,6 +1039,10 @@ static int dsi_14nm_phy_enable(struct msm_dsi_phy *phy,
 
 static void dsi_14nm_phy_disable(struct msm_dsi_phy *phy)
 {
+	/* TB8703N-M180 */
+	pr_info("TB8703N-M180: dsi_14nm_phy_disable\n");
+	dump_stack();
+
 	writel(0, phy->base + REG_DSI_14nm_PHY_CMN_GLBL_TEST_CTRL);
 	writel(0, phy->base + REG_DSI_14nm_PHY_CMN_CTRL_0);
 

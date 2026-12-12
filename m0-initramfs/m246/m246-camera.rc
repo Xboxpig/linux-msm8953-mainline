@@ -1,0 +1,33 @@
+# TB8703N SPEC-CAMERA-02 C3 (M246): 64-bit HIDL camera provider on the
+# libcamera Android HAL (camera.qcom.so -> softISP NV12).  Bind-mounted by
+# the wrapper init over the suppressed 32-bit provider rc.
+#
+# The service binary path is the stock 32-bit provider path with the 64-bit
+# binary bind-mounted over it (vendor domain + vendor linker namespace).
+# Runs as root for the bring-up: /dev/media0 and the v4l subdevs are
+# system:camera 0660 and the mainline ueventd rules don't cover them yet;
+# SELinux is permissive on this build.
+#
+# Started on sys.boot_completed: the libcamera HAL reads its configuration
+# (camera_hal.yaml) and IPA tuning data from /data/lc, so /data must be
+# mounted; cameraserver picks the provider up through the hwservicemanager
+# registration notification.
+
+service vendor-camera64 /vendor/bin/hw/android.hardware.camera.provider@2.4-service
+    interface android.hardware.camera.provider@2.4::ICameraProvider legacy/0
+    class hal
+    user root
+    group root camera system graphics
+    # TB8703N M246: the softISP debayer/scale/JPEG work is CPU-heavy and
+    # runs at ~1.5 cores during preview; demote the provider so SystemUI
+    # and system_server win scheduling contention (avoids input-stealing
+    # "System UI isn't responding" ANRs during capture/flip).
+    priority 10
+    setenv LIBCAMERA_IPA_MODULE_PATH /vendor/lib64/libcamera/ipa
+    setenv LIBCAMERA_LOG_LEVELS *:WARN
+    disabled
+
+on property:sys.boot_completed=1
+    chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/udmabuf
+    start vendor-camera64

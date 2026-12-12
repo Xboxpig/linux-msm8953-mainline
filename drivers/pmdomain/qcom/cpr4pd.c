@@ -14,6 +14,12 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/smp.h>
+#include <linux/math64.h>
+
+#include <asm/sysreg.h>
 
 #define REG_APM_DLY_CNT			0xac
 #define APM_SEL_SWITCH_DLY_MASK		GENMASK(7, 0)
@@ -48,6 +54,29 @@
 
 /* Can't query this from the regulator because it has multiple ranges */
 #define VREG_STEP_UV			5000
+
+/*
+ * TB8703N-OC2 (run-20260819-oc-tune): bounded beyond-fuse overclock support.
+ * Pstates above the last fused reference point (20160 on speed-bin-2 dies)
+ * get the fused corner voltage plus CPR_OC_STEP_UV per pstate unit
+ * (+~25 mV at 21120, +~50 mV at 22080), hard-capped at CPR_OC_VOLT_CEILING_UV
+ * = fused ceiling + 50 mV.  Everything at or below the fused ladder is
+ * byte-for-byte the stock computation.  Without this block a >last-ref
+ * pstate would also walk cpr_interpolate_uv() past the ends of pstates[]
+ * and uV_step[] (latent OOB, unreachable on stock masks).
+ */
+#define CPR_OC_MAX_PSTATE		22080
+#define CPR_OC_VOLT_CEILING_UV		1115000U
+#define CPR_OC_STEP_UV			26
+
+/*
+ * TB8703N-M238 (run-20260820-cpu-sched-oc): PMUv3 cycle-counter clock meter,
+ * restored from run-20260819-oc-vboost-200.  CONFIG_PERF_EVENTS is off on this
+ * kernel, so simpleperf cannot count; this reads the core's TRUE clock directly
+ * against the 19.2 MHz arch timer with IRQs off.  cpufreq/CCF only report the
+ * *requested* rate, which is exactly what the 2112 MHz APCS PLL clamp hides.
+ */
+#define CPR_CLKMEAS_TICKS		96000ULL   /* ~5 ms of the 19.2 MHz timer */
 
 #define to_cpr_pd(gpd) container_of(gpd, struct cpr_pd, pd)
 
@@ -223,6 +252,19 @@ static int cpr_apm_switch_supply(struct cpr_drv *drv, bool high)
 static u32 cpr_interpolate_uv(const struct cpr_pd_data *data, u32 pstate)
 {
 	u32 uVolt, i = 0;
+
+	/* TB8703N-OC2: bounded extrapolation above the last fused ref point */
+	if (pstate > data->pstates[CPR_NUM_REF_POINTS - 1]) {
+		u32 last = data->pstates[CPR_NUM_REF_POINTS - 1];
+		u32 base = min(data->uV[CPR_NUM_REF_POINTS - 1],
+			       CPR_VOLT_CEILING_UV);
+		u32 over = min(pstate, (u32)CPR_OC_MAX_PSTATE) - last;
+
+		uVolt = base + CPR_OC_STEP_UV * over;
+		uVolt = roundup(uVolt, VREG_STEP_UV);
+		return clamp(uVolt, CPR_VOLT_FLOOR_UV, CPR_OC_VOLT_CEILING_UV);
+	}
+
 	for (;i < (CPR_NUM_REF_POINTS - 1) && pstate > data->pstates[i + 1]; i++)
 		continue;
 
@@ -440,6 +482,11 @@ static int cpr_init_domain(struct cpr_drv *drv, unsigned int index)
 	dev_info(&cpd->pd.dev, "level=%5u voltage=%2u uV\n",
 		 data->pstates[i], data->uV[i]);
 
+	pr_info("TB8703N-OC2: CPR OC extension: 21120 -> %u uV, 22080 -> %u uV (cap %u uV)\n",
+		cpr_interpolate_uv(data, 21120),
+		cpr_interpolate_uv(data, 22080),
+		CPR_OC_VOLT_CEILING_UV);
+
 	return 0;
 }
 
@@ -494,6 +541,104 @@ static void cpr_sync_state(struct device *dev)
 	drv->boot_up_uv = 0;
 	cpr_pd_set_pstate_unlocked(drv, cpd, cpd->pstate);
 	mutex_unlock(&drv->lock);
+}
+
+/*
+ * TB8703N-M238 — actual_khz: /sys/kernel/debug/tb8703n_cpu/actual_khz
+ * RO.  The core's TRUE clock, measured on each online CPU from the PMUv3 cycle
+ * counter against the arch timer with interrupts disabled.
+ */
+struct cpr_clkmeas {
+	u64 cycles;
+	u64 ticks;
+	u64 cntfrq;
+};
+
+static void cpr_clkmeas_fn(void *info)
+{
+	struct cpr_clkmeas *m = info;
+	u64 pmcr_save, cnten_save, filtr_save;
+	u64 c0, c1, t0, t1, tend;
+	unsigned long flags;
+
+	local_irq_save(flags);
+
+	pmcr_save = read_sysreg(pmcr_el0);
+	cnten_save = read_sysreg(pmcntenset_el0);
+	filtr_save = read_sysreg(pmccfiltr_el0);
+
+	write_sysreg(0, pmccfiltr_el0);			/* count EL0 and EL1 */
+	/* E: enable, C: reset cycle counter, LC: 64-bit cycle counter */
+	write_sysreg(pmcr_save | BIT(0) | BIT(2) | BIT(6), pmcr_el0);
+	write_sysreg(BIT(31), pmcntenset_el0);
+	isb();
+
+	m->cntfrq = read_sysreg(cntfrq_el0);
+	t0 = read_sysreg(cntvct_el0);
+	c0 = read_sysreg(pmccntr_el0);
+	tend = t0 + CPR_CLKMEAS_TICKS;
+	while (read_sysreg(cntvct_el0) < tend)
+		cpu_relax();
+	c1 = read_sysreg(pmccntr_el0);
+	t1 = read_sysreg(cntvct_el0);
+
+	write_sysreg(BIT(31), pmcntenclr_el0);
+	write_sysreg(cnten_save, pmcntenset_el0);
+	write_sysreg(filtr_save, pmccfiltr_el0);
+	write_sysreg(pmcr_save, pmcr_el0);
+	isb();
+
+	local_irq_restore(flags);
+
+	m->cycles = c1 - c0;
+	m->ticks = t1 - t0;
+}
+
+static int cpr_clkmeas_show(struct seq_file *s, void *unused)
+{
+	struct cpr_drv *drv = s->private;
+	int cpu;
+
+	if (!FIELD_GET(GENMASK(11, 8), read_sysreg(id_aa64dfr0_el1))) {
+		seq_puts(s, "no PMUv3 cycle counter on this core\n");
+		return 0;
+	}
+
+	seq_printf(s, "rail_uv %u pstate %u\n", drv->uv, drv->pstate);
+
+	for_each_online_cpu(cpu) {
+		struct cpr_clkmeas m = {};
+
+		if (smp_call_function_single(cpu, cpr_clkmeas_fn, &m, 1))
+			continue;
+		if (!m.ticks || !m.cntfrq)
+			continue;
+
+		seq_printf(s, "cpu%d %llu kHz cycles %llu ticks %llu cntfrq %llu\n",
+			   cpu, div64_u64(m.cycles * m.cntfrq, m.ticks * 1000),
+			   m.cycles, m.ticks, m.cntfrq);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(cpr_clkmeas);
+
+static void cpr_oc_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+static void cpr_oc_debugfs_init(struct cpr_drv *drv)
+{
+	struct dentry *d = debugfs_create_dir("tb8703n_cpu", NULL);
+
+	if (IS_ERR(d))
+		return;
+
+	debugfs_create_file("actual_khz", 0444, d, drv, &cpr_clkmeas_fops);
+	devm_add_action_or_reset(drv->dev, cpr_oc_debugfs_remove, d);
+	dev_info(drv->dev,
+		 "TB8703N-M238: actual_khz PMUv3 clock meter at /sys/kernel/debug/tb8703n_cpu/actual_khz\n");
 }
 
 static int cpr_probe(struct platform_device *pdev)
@@ -564,6 +709,8 @@ static int cpr_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(drv->dev, ret,
 				"could not register cpufreq notifier\n");
+
+	cpr_oc_debugfs_init(drv);
 
 	return of_genpd_add_provider_onecell(dev->of_node, &drv->cell_data);
 }

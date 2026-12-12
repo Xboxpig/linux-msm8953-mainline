@@ -168,6 +168,12 @@ struct thread_struct {
 	unsigned int		vl_onexec[ARM64_VEC_MAX]; /* vl after next exec */
 	unsigned long		fault_address;	/* fault info */
 	unsigned long		fault_code;	/* ESR_EL1 value */
+	u64			tb8703n_compat_svc_ts_ns;
+	unsigned long		tb8703n_compat_svc_pc;
+	unsigned long		tb8703n_compat_svc_sp;
+	unsigned long		tb8703n_compat_svc_delta;
+	u32			tb8703n_compat_svc_nr;
+	u32			tb8703n_compat_svc_pid;
 	struct debug_info	debug;		/* debugging */
 
 	struct user_fpsimd_state	kernel_fpsimd_state;

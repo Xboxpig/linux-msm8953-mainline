@@ -161,6 +161,16 @@ struct vfe_device {
 	struct camss_video_ops video_ops;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	/*
+	 * TB8703N-M235: use count for genpd_link.  vfe_get()/vfe_put() and
+	 * ispif_reset() (via camss_pm_domain_on/off) both toggle the VFE
+	 * power domain; without a count the ispif nested off deletes the
+	 * link and NULLs the pointer while vfe_get() still holds a logical
+	 * reference, and the final vfe_put() then derefs NULL in
+	 * device_link_del().  All callers hold the media graph mutex, so a
+	 * plain int is race-free.
+	 */
+	int genpd_usecount;
 };
 
 struct camss_subdev_resources;

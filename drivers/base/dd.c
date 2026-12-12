@@ -22,6 +22,7 @@
 #include <linux/dma-map-ops.h>
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/kthread.h>
 #include <linux/wait.h>
 #include <linux/async.h>
@@ -361,6 +362,16 @@ static int deferred_probe_initcall(void)
 	 */
 	driver_deferred_probe_trigger();
 	flush_work(&deferred_probe_work);
+
+	if (of_machine_is_compatible("lenovo,tb8703n")) {
+		struct device_private *p;
+
+		mutex_lock(&deferred_probe_mutex);
+		list_for_each_entry(p, &deferred_probe_pending_list, deferred_probe)
+			dev_warn(p->device, "TB8703N deferred probe: %s",
+				 p->deferred_probe_reason ?: "(reason unknown)\n");
+		mutex_unlock(&deferred_probe_mutex);
+	}
 
 	if (driver_deferred_probe_timeout > 0) {
 		schedule_delayed_work(&deferred_probe_timeout_work,

@@ -296,16 +296,35 @@ found:
  * Sends a command to the SCM and waits for the command to finish processing.
  * This should *only* be called in pre-emptible context.
  */
+/* TB8703N-M182: timestamped log of every TZ entry/exit (MDSS kill hunt) */
+static void m182_scm_log(const char *what, const struct qcom_scm_desc *desc,
+			 int ret)
+{
+	static atomic_t m182_scm_prints = ATOMIC_INIT(0);
+
+	if (atomic_inc_return(&m182_scm_prints) <= 160)
+		pr_info("TB8703N-M182: scm %s svc=0x%02x cmd=0x%02x a0=%llx ret=%d\n",
+			what, desc->svc, desc->cmd, desc->args[0], ret);
+}
+
 static int qcom_scm_call(struct device *dev, const struct qcom_scm_desc *desc,
 			 struct qcom_scm_res *res)
 {
+	int ret;
+
 	might_sleep();
 	switch (__get_convention()) {
 	case SMC_CONVENTION_ARM_32:
 	case SMC_CONVENTION_ARM_64:
-		return scm_smc_call(dev, desc, res, false);
+		m182_scm_log("call>", desc, 0);
+		ret = scm_smc_call(dev, desc, res, false);
+		m182_scm_log("call<", desc, ret);
+		return ret;
 	case SMC_CONVENTION_LEGACY:
-		return scm_legacy_call(dev, desc, res);
+		m182_scm_log("legacy>", desc, 0);
+		ret = scm_legacy_call(dev, desc, res);
+		m182_scm_log("legacy<", desc, ret);
+		return ret;
 	default:
 		pr_err("Unknown current SCM calling convention.\n");
 		return -EINVAL;
@@ -325,12 +344,20 @@ static int qcom_scm_call_atomic(struct device *dev,
 				const struct qcom_scm_desc *desc,
 				struct qcom_scm_res *res)
 {
+	int ret;
+
 	switch (__get_convention()) {
 	case SMC_CONVENTION_ARM_32:
 	case SMC_CONVENTION_ARM_64:
-		return scm_smc_call(dev, desc, res, true);
+		m182_scm_log("atomic>", desc, 0);
+		ret = scm_smc_call(dev, desc, res, true);
+		m182_scm_log("atomic<", desc, ret);
+		return ret;
 	case SMC_CONVENTION_LEGACY:
-		return scm_legacy_call_atomic(dev, desc, res);
+		m182_scm_log("legacy-a>", desc, 0);
+		ret = scm_legacy_call_atomic(dev, desc, res);
+		m182_scm_log("legacy-a<", desc, ret);
+		return ret;
 	default:
 		pr_err("Unknown current SCM calling convention.\n");
 		return -EINVAL;
@@ -898,7 +925,12 @@ int qcom_scm_restore_sec_cfg(u32 device_id, u32 spare)
 	struct qcom_scm_res res;
 	int ret;
 
+	/* TB8703N-M181: bracket TZ calls suspected of resetting MDSS/DSI */
+	pr_info("TB8703N-M181: restore_sec_cfg(dev=%u spare=%u) begin\n",
+		device_id, spare);
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	pr_info("TB8703N-M181: restore_sec_cfg(dev=%u) end ret=%d res=%llu\n",
+		device_id, ret, res.result[0]);
 
 	return ret ? : res.result[0];
 }
@@ -939,7 +971,11 @@ int qcom_scm_iommu_secure_ptbl_init(u64 addr, u32 size, u32 spare)
 	};
 	int ret;
 
+	/* TB8703N-M181: bracket TZ calls suspected of resetting MDSS/DSI */
+	pr_info("TB8703N-M181: iommu_secure_ptbl_init(size=%u spare=%u) begin\n",
+		size, spare);
 	ret = qcom_scm_call(__scm->dev, &desc, NULL);
+	pr_info("TB8703N-M181: iommu_secure_ptbl_init end ret=%d\n", ret);
 
 	/* the pg table has been initialized already, ignore the error */
 	if (ret == -EPERM)

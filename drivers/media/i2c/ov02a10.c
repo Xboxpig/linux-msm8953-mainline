@@ -735,6 +735,7 @@ static const struct v4l2_ctrl_ops ov02a10_ctrl_ops = {
 static int ov02a10_initialize_controls(struct ov02a10 *ov02a10)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&ov02a10->subdev);
+	struct v4l2_fwnode_device_properties props;
 	const struct ov02a10_mode *mode;
 	struct v4l2_ctrl_handler *handler;
 	struct v4l2_ctrl *ctrl;
@@ -746,7 +747,7 @@ static int ov02a10_initialize_controls(struct ov02a10 *ov02a10)
 
 	handler = &ov02a10->ctrl_handler;
 	mode = ov02a10->cur_mode;
-	ret = v4l2_ctrl_handler_init(handler, 7);
+	ret = v4l2_ctrl_handler_init(handler, 9);
 	if (ret)
 		return ret;
 
@@ -794,6 +795,18 @@ static int ov02a10_initialize_controls(struct ov02a10 *ov02a10)
 		goto err_free_handler;
 	}
 
+	ret = v4l2_fwnode_device_parse(&client->dev, &props);
+	if (ret)
+		goto err_free_handler;
+
+	/* A 180-degree mount is already compensated in the sensor. */
+	if (ov02a10->upside_down)
+		props.rotation = 0;
+
+	ret = v4l2_ctrl_new_fwnode_properties(handler, &ov02a10_ctrl_ops, &props);
+	if (ret)
+		goto err_free_handler;
+
 	ov02a10->subdev.ctrl_handler = handler;
 
 	return 0;
@@ -833,6 +846,14 @@ static int ov02a10_check_hwcfg(struct device *dev, struct ov02a10 *ov02a10)
 
 	if (!ret)
 		ov02a10->mipi_clock_voltage = clk_volt;
+
+	/*
+	 * TB8703N-M236: the property above is optional - do not let its
+	 * -EINVAL leak into the return value when the link-frequency
+	 * validation below succeeds (upstream bug: probe fails on any DT
+	 * lacking ovti,mipi-clock-voltage).
+	 */
+	ret = 0;
 
 	for (i = 0; i < ARRAY_SIZE(link_freq_menu_items); i++) {
 		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
@@ -909,7 +930,13 @@ static int ov02a10_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(ov02a10->pd_gpio),
 				     "failed to get powerdown-gpios\n");
 
-	ov02a10->rst_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	/*
+	 * TB8703N-M236: modules with the RST_PD pad tied off expose only the
+	 * PD control line (Lenovo TB-8703N front camera); treat reset as
+	 * optional.  gpiod_set_value_cansleep(NULL, ...) is a no-op.
+	 */
+	ov02a10->rst_gpio = devm_gpiod_get_optional(dev, "reset",
+						    GPIOD_OUT_HIGH);
 	if (IS_ERR(ov02a10->rst_gpio))
 		return dev_err_probe(dev, PTR_ERR(ov02a10->rst_gpio),
 				     "failed to get reset-gpios\n");

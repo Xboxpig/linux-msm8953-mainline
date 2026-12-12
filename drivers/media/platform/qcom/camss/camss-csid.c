@@ -609,10 +609,17 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 		 * From SDM845 onwards, the VFE needs to be powered on before
 		 * switching on the CSID. Do so unconditionally, as there is no
 		 * drawback in following the same powering order on older SoCs.
+		 *
+		 * TB8703N-M236: only where a parent VFE exists.  msm8953 has
+		 * three CSIDs but two VFEs, so CSID2 (front camera path) has
+		 * no 1:1 VFE and the get() would fail with -EINVAL; the VFEs
+		 * are powered through their own s_power/ispif path there.
 		 */
-		ret = csid->res->parent_dev_ops->get(camss, csid->id);
-		if (ret < 0)
-			return ret;
+		if (csid->id < camss->res->vfe_num) {
+			ret = csid->res->parent_dev_ops->get(camss, csid->id);
+			if (ret < 0)
+				return ret;
+		}
 
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0)
@@ -662,7 +669,9 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 		regulator_bulk_disable(csid->num_supplies,
 				       csid->supplies);
 		pm_runtime_put_sync(dev);
-		csid->res->parent_dev_ops->put(camss, csid->id);
+		/* TB8703N-M236: balanced with the conditional get() above */
+		if (csid->id < camss->res->vfe_num)
+			csid->res->parent_dev_ops->put(camss, csid->id);
 	}
 
 	return ret;

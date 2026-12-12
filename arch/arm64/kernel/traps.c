@@ -25,6 +25,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/sizes.h>
 #include <linux/syscalls.h>
+#include <linux/tb8703n-boot-marker.h>
 #include <linux/mm_types.h>
 #include <linux/kasan.h>
 #include <linux/ubsan.h>

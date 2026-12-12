@@ -1539,6 +1539,18 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	pctrl->dev = &pdev->dev;
 	pctrl->soc = soc_data;
 	pctrl->chip = msm_gpio_template;
+	/*
+	 * M34a diagnostic: GPIO core eagerly calls get_direction() while it
+	 * registers a chip. On TB8703N that first TLMM read faults before any
+	 * consumer can be isolated. This does not make TLMM GPIOs usable; it
+	 * only lets the board opt out of that eager read for the next probe step.
+	 */
+	if (of_property_read_bool(pctrl->dev->of_node,
+				  "qcom,skip-gpio-get-direction")) {
+		pctrl->chip.get_direction = NULL;
+		dev_warn(pctrl->dev,
+			 "skipping eager GPIO direction reads for board diagnostic\n");
+	}
 	pctrl->intr_target_use_scm = of_device_is_compatible(
 					pctrl->dev->of_node,
 					"qcom,ipq8064-pinctrl");

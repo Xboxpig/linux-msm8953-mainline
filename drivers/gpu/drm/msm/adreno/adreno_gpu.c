@@ -25,7 +25,19 @@ static u64 address_space_size = 0;
 MODULE_PARM_DESC(address_space_size, "Override for size of processes private GPU address space");
 module_param(address_space_size, ullong, 0600);
 
+static bool tb8703n_capture_iova_fault;
+MODULE_PARM_DESC(tb8703n_capture_iova_fault,
+			 "Capture TB8703N qcom-iommu GPU faults in a devcoredump");
+module_param_named(tb8703n_capture_iova_fault, tb8703n_capture_iova_fault,
+			   bool, 0600);
+
 static bool zap_available = true;
+
+static bool adreno_tb8703n_capture_iova_fault(struct msm_gpu *gpu)
+{
+	return tb8703n_capture_iova_fault &&
+		of_machine_is_compatible("lenovo,tb8703n");
+}
 
 static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 		u32 pasid)
@@ -255,7 +267,8 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
 			 u32 scratch[4])
 {
 	const char *type = "UNKNOWN";
-	bool do_devcoredump = info && !READ_ONCE(gpu->crashstate);
+	bool do_devcoredump = (info || adreno_tb8703n_capture_iova_fault(gpu)) &&
+			     !READ_ONCE(gpu->crashstate);
 
 	/*
 	 * If we aren't going to be resuming later from fault_worker, then do
@@ -321,6 +334,12 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_file_private *ctx,
 		return 0;
 	case MSM_PARAM_GMEM_SIZE:
 		*value = adreno_gpu->info->gmem;
+		if (of_machine_is_compatible("lenovo,tb8703n"))
+			dev_info_once(gpu->dev->dev,
+				      "TB8703N: GET_PARAM GMEM_SIZE=%llu bytes, revn=%u, chip_id=0x%08x\n",
+				      (unsigned long long)*value,
+				      adreno_gpu->info->revn,
+				      adreno_gpu->chip_id);
 		return 0;
 	case MSM_PARAM_GMEM_BASE:
 		if (adreno_is_a650_family(adreno_gpu) ||

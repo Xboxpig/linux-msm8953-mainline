@@ -858,7 +858,7 @@ SYM_CODE_START(ret_from_fork)
 	cbz	x19, 1f				// not a kernel thread
 	mov	x0, x20
 	blr	x19
-1:	get_current_task tsk
+	1:	get_current_task tsk
 	mov	x0, sp
 	bl	asm_exit_to_user_mode
 	b	ret_to_user

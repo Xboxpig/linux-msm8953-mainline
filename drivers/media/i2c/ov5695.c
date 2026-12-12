@@ -1219,6 +1219,81 @@ err_free_handler:
 	return ret;
 }
 
+/*
+ * TB8703N-M234 (SPEC-CAMERA-02 C1 diag): on chip-id failure, autopsy the
+ * powered bus: chip-id reads at candidate SCCB addresses, then a full-bus
+ * ACK scan, in both reset-line polarities.  Everything (rails, mclk, CCI)
+ * is still in the exact probe power state, so a NAK here is a real NAK.
+ * Diagnostic-only; runs once, never on the production happy path.
+ */
+static void tb8703n_m234_bus_autopsy(struct ov5695 *ov5695,
+				     struct i2c_client *client)
+{
+	static bool done;
+	const u16 try_addrs[] = { 0x10, 0x36, 0x21, 0x20 };
+	unsigned short orig = client->addr;
+	int pass, i, ret, timeouts;
+	u32 id;
+
+	if (done)
+		return;
+	done = true;
+
+	for (pass = 0; pass < 2; pass++) {
+		dev_info(&client->dev,
+			 "TB8703N-M234: autopsy pass %d (reset gpiod=%d)\n",
+			 pass, pass);
+
+		for (i = 0; i < ARRAY_SIZE(try_addrs); i++) {
+			client->addr = try_addrs[i];
+			id = 0;
+			ret = ov5695_read_reg(client, OV5695_REG_CHIP_ID,
+					      OV5695_REG_VALUE_24BIT, &id);
+			dev_info(&client->dev,
+				 "TB8703N-M234: addr 0x%02x chip-id ret=%d id=0x%06x\n",
+				 try_addrs[i], ret, id);
+		}
+
+		timeouts = 0;
+		for (i = 0x08; i <= 0x77; i++) {
+			u8 dummy = 0;
+			struct i2c_msg msg = {
+				.addr = i,
+				.flags = I2C_M_RD,
+				.len = 1,
+				.buf = &dummy,
+			};
+
+			ret = i2c_transfer(client->adapter, &msg, 1);
+			if (ret >= 0) {
+				dev_info(&client->dev,
+					 "TB8703N-M234: ACK at 0x%02x (read=0x%02x)\n",
+					 i, dummy);
+				timeouts = 0;
+			} else if (ret == -ETIMEDOUT && ++timeouts >= 5) {
+				dev_info(&client->dev,
+					 "TB8703N-M234: 5 consecutive timeouts at 0x%02x, bus dead, aborting scan\n",
+					 i);
+				break;
+			}
+		}
+		client->addr = orig;
+
+		/*
+		 * Pass 1 repeats the scan with the reset line flipped to the
+		 * opposite (asserted) level, in case the module inverts
+		 * XSHUTDOWN.  Restored below.
+		 */
+		if (pass == 0) {
+			gpiod_set_value_cansleep(ov5695->reset_gpio, 1);
+			usleep_range(10000, 11000);
+		}
+	}
+	gpiod_set_value_cansleep(ov5695->reset_gpio, 0);
+	usleep_range(1000, 1200);
+	dev_info(&client->dev, "TB8703N-M234: autopsy done\n");
+}
+
 static int ov5695_check_sensor_id(struct ov5695 *ov5695,
 				  struct i2c_client *client)
 {
@@ -1230,6 +1305,7 @@ static int ov5695_check_sensor_id(struct ov5695 *ov5695,
 			      OV5695_REG_VALUE_24BIT, &id);
 	if (id != CHIP_ID) {
 		dev_err(dev, "Unexpected sensor id(%06x), ret(%d)\n", id, ret);
+		tb8703n_m234_bus_autopsy(ov5695, client);
 		return ret;
 	}
 

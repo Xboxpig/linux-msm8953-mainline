@@ -598,6 +598,13 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 	if (!vfe->genpd)
 		return;
 
+	/* TB8703N-M235: balanced against vfe_pm_domain_on() */
+	if (WARN_ON(vfe->genpd_usecount <= 0))
+		return;
+
+	if (--vfe->genpd_usecount > 0)
+		return;
+
 	device_link_del(vfe->genpd_link);
 	vfe->genpd_link = NULL;
 }
@@ -613,12 +620,19 @@ int vfe_pm_domain_on(struct vfe_device *vfe)
 	if (!vfe->genpd)
 		return 0;
 
+	if (vfe->genpd_usecount++ > 0)
+		return 0;
+
+	pr_info_once("TB8703N-M235: camss vfe genpd refcount fix active\n");
+
 	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
 					  DL_FLAG_STATELESS |
 					  DL_FLAG_PM_RUNTIME |
 					  DL_FLAG_RPM_ACTIVE);
-	if (!vfe->genpd_link)
+	if (!vfe->genpd_link) {
+		vfe->genpd_usecount--;
 		return -EINVAL;
+	}
 
 	return 0;
 }

@@ -1400,4 +1400,17 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+config TOUCHSCREEN_HIMAX_HX852XF
+	tristate "Himax HX852xF touchscreen driver"
+	depends on I2C
+	depends on GPIOLIB || COMPILE_TEST
+	depends on REGULATOR
+	select INPUT_MT
+	help
+	  Say Y here to enable support for Himax HX852xF touchscreen
+	  controllers, including the HX8529-F65 used by the Lenovo TB-8703N.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called himax_hx852xf.
+
 endif

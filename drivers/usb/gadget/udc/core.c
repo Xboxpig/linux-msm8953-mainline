@@ -702,7 +702,15 @@ EXPORT_SYMBOL_GPL(usb_gadget_vbus_disconnect);
 static int usb_gadget_connect_locked(struct usb_gadget *gadget)
 	__must_hold(&gadget->udc->connect_lock)
 {
+	static atomic_t tb8703n_connect_count = ATOMIC_INIT(0);
 	int ret = 0;
+	bool trace = atomic_inc_return(&tb8703n_connect_count) <= 64;
+
+	if (trace)
+		pr_err("TB8703N-UDC: connect entry deactivated=%u allow=%u started=%u connected=%u pullup=%ps\n",
+			gadget->deactivated, gadget->udc->allow_connect,
+			gadget->udc->started, gadget->connected,
+			gadget->ops->pullup);
 
 	if (!gadget->ops->pullup) {
 		ret = -EOPNOTSUPP;
@@ -725,6 +733,10 @@ static int usb_gadget_connect_locked(struct usb_gadget *gadget)
 		gadget->connected = 1;
 
 out:
+	if (trace)
+		pr_err("TB8703N-UDC: connect exit ret=%d deactivated=%u allow=%u started=%u connected=%u\n",
+			ret, gadget->deactivated, gadget->udc->allow_connect,
+			gadget->udc->started, gadget->connected);
 	trace_usb_gadget_connect(gadget, ret);
 
 	return ret;
@@ -1604,15 +1616,20 @@ static int gadget_bind_driver(struct device *dev)
 	mutex_unlock(&udc_lock);
 
 	dev_dbg(&udc->dev, "binding gadget driver [%s]\n", driver->function);
+	pr_err("TB8703N-UDC: binding driver=%s udc=%s\n",
+		driver->function, dev_name(&udc->dev));
 
 	usb_gadget_udc_set_speed(udc, driver->max_speed);
 
 	ret = driver->bind(udc->gadget, driver);
+	pr_err("TB8703N-UDC: driver bind ret=%d deactivated=%u\n",
+		ret, gadget->deactivated);
 	if (ret)
 		goto err_bind;
 
 	mutex_lock(&udc->connect_lock);
 	ret = usb_gadget_udc_start_locked(udc);
+	pr_err("TB8703N-UDC: udc start ret=%d started=%u\n", ret, udc->started);
 	if (ret) {
 		mutex_unlock(&udc->connect_lock);
 		goto err_start;

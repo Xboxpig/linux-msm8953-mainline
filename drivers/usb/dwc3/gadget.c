@@ -2608,6 +2608,12 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 		reg &= DWC3_DSTS_DEVCTRLHLT;
 	} while (--timeout && !(!is_on ^ !reg));
 
+	if (dwc3_tb8703n_trace_active())
+		dev_err(dwc->dev,
+			 "TB8703N-DWC3: run_stop=%u timeout=%u dctl=%#x dsts=%#x\n",
+			 is_on, timeout, dwc3_readl(dwc->regs, DWC3_DCTL),
+			 dwc3_readl(dwc->regs, DWC3_DSTS));
+
 	if (!timeout)
 		return -ETIMEDOUT;
 
@@ -4345,6 +4351,17 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 static void dwc3_gadget_interrupt(struct dwc3 *dwc,
 		const struct dwc3_event_devt *event)
 {
+	static atomic_t tb8703n_event_count = ATOMIC_INIT(0);
+
+	if (dwc3_tb8703n_trace_active() &&
+	    atomic_inc_return(&tb8703n_event_count) <= 128)
+		dev_err(dwc->dev,
+			 "TB8703N-DWC3: event=%u info=%#x dsts=%#x dctl=%#x connected=%u softconnect=%u\n",
+			 event->type, event->event_info,
+			 dwc3_readl(dwc->regs, DWC3_DSTS),
+			 dwc3_readl(dwc->regs, DWC3_DCTL),
+			 dwc->connected, dwc->softconnect);
+
 	switch (event->type) {
 	case DWC3_DEVICE_EVENT_DISCONNECT:
 		dwc3_gadget_disconnect_interrupt(dwc);

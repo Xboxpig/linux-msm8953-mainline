@@ -4,12 +4,14 @@
 #include <linux/kernel.h>
 #include <linux/bitops.h>
 #include <linux/err.h>
+#include <linux/init.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/clk-provider.h>
 #include <linux/regmap.h>
 #include <linux/reset-controller.h>
+#include <linux/string.h>
 
 #include <dt-bindings/clock/qcom,gcc-msm8953.h>
 
@@ -1078,6 +1080,7 @@ static const struct freq_tbl ftbl_gfx3d_clk_src[] = {
 	F(133330000, P_GPLL0_DIV2, 3, 0, 0),
 	F(160000000, P_GPLL0_DIV2, 2.5, 0, 0),
 	F(200000000, P_GPLL0_DIV2, 2, 0, 0),
+	F(216000000, P_GPLL6_DIV2, 2.5, 0, 0),
 	F(266670000, P_GPLL0, 3.0, 0, 0),
 	F(320000000, P_GPLL0, 2.5, 0, 0),
 	F(400000000, P_GPLL0, 2, 0, 0),
@@ -1088,6 +1091,15 @@ static const struct freq_tbl ftbl_gfx3d_clk_src[] = {
 	F(650000000, P_GPLL3, 2, 0, 0),
 	F(685000000, P_GPLL3, 2, 0, 0),
 	F(725000000, P_GPLL3, 2, 0, 0),
+	/*
+	 * TB8703N-OC1: exploration rows above the m198-proven 725 MHz.
+	 * GPLL3 runs 1520/1600 MHz (inside its 1-2 GHz VCO), postdiv 2.
+	 * Same fixed VDDCX TURBO corner as 650-725 (no voltage surface
+	 * exists for the GPU on this board); reachable only when the DTB
+	 * carries matching OPPs and max_freq is raised at runtime.
+	 */
+	F(760000000, P_GPLL3, 2, 0, 0),
+	F(800000000, P_GPLL3, 2, 0, 0),
 	{ }
 };
 
@@ -1454,6 +1466,11 @@ static const struct freq_tbl ftbl_sdcc1_apps_clk_src[] = {
 	F(100000000, P_GPLL0, 8, 0, 0),
 	F(177770000, P_GPLL0, 4.5, 0, 0),
 	F(192000000, P_GPLL4, 6, 0, 0),
+	/*
+	 * TB8703N-OC4: JEDEC HS200 ceiling.  Exact from GPLL0 (800 MHz / 4);
+	 * the stock 192 MHz row is only the GPLL4/6 convenience divider.
+	 */
+	F(200000000, P_GPLL0, 4, 0, 0),
 	F(384000000, P_GPLL4, 3, 0, 0),
 	{ }
 };
@@ -4219,7 +4236,70 @@ static int gcc_msm8953_probe(struct platform_device *pdev)
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
+	/*
+	 * TB8703N-M179: under the lk2nd simplefb handoff (TB8703N-M49 KMS
+	 * deferral) Linux must never power-cycle MDSS_GDSC: the M178 tracer
+	 * proved the handoff arrives alive (INTF1 timing engine scanning at
+	 * 60 fps, DSI PLL locked at lk2nd's DEC=0x5e) and is then killed at
+	 * t~1.0-1.2s by a software SW_COLLAPSE of mdss_gdsc (genpd powering
+	 * off the "unused" domain around an EPROBE_DEFER attach/detach),
+	 * which resets every MDSS register (INTF1_EN=0, FRAME_COUNT=0, PLL
+	 * wiped). Nothing re-programs the pipe under the deferral, so the
+	 * glass stays black behind a lit backlight while fb0 readback looks
+	 * perfect. The earlier M176 link-clock claim was curing collateral
+	 * damage downstream of this wipe. Marking the GDSC ALWAYS_ON (only
+	 * in handoff mode) keeps the bootloader scanout state intact; real
+	 * KMS-takeover images (lk2nd.m102=1) are unaffected.
+	 */
+	if (strstr(saved_command_line, "lk2nd.pass-simplefb") &&
+	    !strstr(saved_command_line, "lk2nd.m102=1")) {
+		/*
+		 * TB8703N-M201D: also exempt every MDSS branch clock from
+		 * the late_initcall_sync clk_disable_unused sweep.  m201b
+		 * live kill (2026-08-17 01:13Z boot, M181 trace): whether
+		 * the scanout survived the sweep was probe-timing luck -
+		 * gcc happened to register at t=1.748s, after the M184
+		 * late_initcall claim ran (1.711s, all -EPROBE_DEFER) and
+		 * before the 1.953s sweep, so ahb/pclk0/byte0 were gated
+		 * with the panel mid-scan.  M176 (DSI host claim) probed
+		 * at 3.1s - also too late.  Flagging the branches at the
+		 * source removes the race entirely; the parent RCGs have
+		 * no disable ops so the sweep cannot touch them, and the
+		 * DSI PLL is unregistered until the (later) PHY probe.
+		 * KMS-takeover images (lk2nd.m102=1) are unaffected.
+		 */
+		/*
+		 * TB8703N-D3D (SPEC-DISPLAY-03 d3-d): the imperative M179
+		 * ALWAYS_ON shim is retired.  Since d3-a the /chosen
+		 * framebuffer node carries power-domains = MDSS_GDSC, so
+		 * simplefb itself is a genpd consumer (d3-c pm_genpd_summary:
+		 * 90001000.framebuffer listed under mdss_gdsc) and holds the
+		 * domain on for the whole handoff — the EPROBE_DEFER
+		 * attach/detach SW_COLLAPSE that M179 guarded against can no
+		 * longer power off a domain with a bound consumer.
+		 */
+		pr_info("TB8703N-D3D: M179 mdss_gdsc ALWAYS_ON shim disabled (declarative keepalive)\n");
+
+		/*
+		 * TB8703N-D3E (SPEC-DISPLAY-03 d3-e): the M201D
+		 * CLK_IGNORE_UNUSED flags are retired too.  d3-b..d3-d
+		 * proved simplefb holds all seven MDSS branch clocks
+		 * (enable_count >= 1) from its ~0.86 s probe — well before
+		 * the ~2 s clk_disable_unused sweep, which only gates
+		 * enable_count == 0 clocks.  The m201b probe-timing race
+		 * (gcc at 1.748 s) cannot recur: the declarative clocks
+		 * property makes simplefb's probe order a fw_devlink
+		 * dependency, and FC was continuous across the sweep on
+		 * every d3 level.  Imperative keepalive faces are now zero
+		 * (M183/M185 excepted by contract).
+		 */
+		pr_info("TB8703N-D3E: M201D CLK_IGNORE_UNUSED flags disabled (fully declarative keepalive)\n");
+	}
+
 	clk_alpha_pll_configure(&gpll3_early, regmap, &gpll3_early_config);
+
+	pr_info("TB8703N-OC1: gfx3d OC ftbl rows 760/800 MHz present (GPLL3/2, fixed TURBO corner)\n");
+	pr_info("TB8703N-OC4: sdcc1 200 MHz HS200 row present (GPLL0/4)\n");
 
 	/* Enable GPLL4 output to APSS */
 	regmap_update_bits(regmap, 0x60000, BIT(3), BIT(3));
